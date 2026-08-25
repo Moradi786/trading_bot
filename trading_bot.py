@@ -253,7 +253,24 @@ S3_SMA7_FILTER = os.getenv("S3_SMA7_FILTER", "true").lower() == "true"  # شکس
 S3_VOLUME_RATIO = float(os.getenv("S3_VOLUME_RATIO", "1.5"))            # حداقل ضریب حجم شکست
 
 # تعداد استراتژی‌هایی که باید همزمان تأیید کنند تا سیگنال ارسال شود (2 = قوی‌تر و دقیق‌تر)
-VOTES_NEEDED = int(os.getenv("VOTES_NEEDED", "2"))
+VOTES_NEEDED = int(os.getenv("VOTES_NEEDED", "2"))  # legacy compatibility; scoring below is authoritative
+# ============ SIGNAL SCORING / MARKET REGIME ============
+MIN_SIGNAL_SCORE = float(os.getenv("MIN_SIGNAL_SCORE", "70"))
+S1_SCORE = float(os.getenv("S1_SCORE", "30"))
+S2_SCORE = float(os.getenv("S2_SCORE", "25"))
+S3_SCORE = float(os.getenv("S3_SCORE", "30"))
+MTF_4H_SCORE = float(os.getenv("MTF_4H_SCORE", "20"))
+MTF_1H_SCORE = float(os.getenv("MTF_1H_SCORE", "15"))
+MAX_BREAKOUT_EXTENSION_ATR = float(os.getenv("MAX_BREAKOUT_EXTENSION_ATR", "1.5"))
+RANGE_ADX_THRESHOLD = float(os.getenv("RANGE_ADX_THRESHOLD", "18"))
+S1_MIN_ADX = float(os.getenv("S1_MIN_ADX", "23"))
+S1_MIN_VOLUME_RATIO = float(os.getenv("S1_MIN_VOLUME_RATIO", "1.05"))
+S1_RSI_LONG = float(os.getenv("S1_RSI_LONG", "55"))
+S1_RSI_SHORT = float(os.getenv("S1_RSI_SHORT", "45"))
+S1_DI_CROSS_LOOKBACK = int(os.getenv("S1_DI_CROSS_LOOKBACK", "3"))
+S3_MIN_BODY_RATIO = float(os.getenv("S3_MIN_BODY_RATIO", "0.55"))
+S3_BREAKOUT_ATR_BUFFER = float(os.getenv("S3_BREAKOUT_ATR_BUFFER", "0.10"))
+DUPLICATE_CANDLE_LOCK = os.getenv("DUPLICATE_CANDLE_LOCK", "true").lower() == "true"
 # حداکثر فاصلهٔ قیمت لحظه‌ای از قیمت سیگنال (٪) — اگر قیمت جابه‌جا شده بود سیگنال ارسال نشود
 MAX_SLIPPAGE = float(os.getenv("MAX_SLIPPAGE", "0.5"))
 
@@ -1199,13 +1216,17 @@ class AIEngine:
     ]
     def __init__(self):
         self.model = XGBClassifier(
-            n_estimators=150, max_depth=4, learning_rate=0.03,
-            subsample=0.8, colsample_bytree=0.8, eval_metric="logloss", random_state=42
+            n_estimators=120, max_depth=3, learning_rate=0.04,
+            subsample=0.8, colsample_bytree=0.8, min_child_weight=3,
+            reg_alpha=0.1, reg_lambda=1.5, eval_metric="logloss", random_state=42
         )
         self.scaler = StandardScaler()
         self.is_trained = False
-        self.min_samples = 8
+        # Eight samples is unsafe for a tree model. Require enough history and both classes.
+        self.min_samples = int(os.getenv("AI_MIN_SAMPLES", "80"))
+        self.min_class_samples = int(os.getenv("AI_MIN_CLASS_SAMPLES", "20"))
         self._training = False
+        self.last_validation_accuracy = None
         self.load()
 
     def save(self):
@@ -1225,11 +1246,13 @@ class AIEngine:
                 LOGGER.info("AI model loaded.")
             except Exception as e:
                 LOGGER.error("Load error: " + str(e))
+                self.is_trained = False
 
     async def predict(self, features: Dict[str, float]) -> float:
-        if not self.is_trained: return 0.50
+        if not self.is_trained:
+            return 0.50
         def _pred():
-            df = pd.DataFrame([features])[self.FEATURE_COLS].fillna(0.0)
+            df = pd.DataFrame([features])[self.FEATURE_COLS].replace([np.inf, -np.inf], np.nan).fillna(0.0)
             Xs = self.scaler.transform(df)
             return float(self.model.predict_proba(Xs)[0][1])
         return await asyncio.to_thread(_pred)
@@ -1241,30 +1264,74 @@ class AIEngine:
         return "Low"
 
     async def retrain(self):
-        if self._training: return False
+        if self._training:
+            return False
         self._training = True
         try:
-            df = await db_fetch_df("SELECT * FROM trade_features WHERE outcome IS NOT NULL")
+            df = await db_fetch_df("SELECT * FROM trade_features WHERE outcome IS NOT NULL ORDER BY timestamp ASC, id ASC")
             if len(df) < self.min_samples or len(df["outcome"].unique()) < 2:
-                LOGGER.info("Not enough data for training ({}).".format(len(df)))
+                LOGGER.info("Not enough data for training ({}, need at least {}).".format(len(df), self.min_samples))
                 return False
+            counts = df["outcome"].value_counts()
+            if counts.get(0, 0) < self.min_class_samples or counts.get(1, 0) < self.min_class_samples:
+                LOGGER.info("AI training skipped: class balance too small {}.".format(counts.to_dict()))
+                return False
+
             def _train():
+                local = df.copy()
                 for c in self.FEATURE_COLS:
-                    if c not in df.columns: df[c] = 0.0
-                X = df[self.FEATURE_COLS].astype(float)
-                y = df["outcome"].astype(int)
-                pos = (y == 1).sum(); neg = (y == 0).sum()
+                    if c not in local.columns:
+                        local[c] = 0.0
+                X = local[self.FEATURE_COLS].astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+                y = local["outcome"].astype(int)
+
+                # Time-ordered holdout: never shuffle future observations into the past.
+                split = max(int(len(X) * 0.8), 1)
+                if split >= len(X):
+                    return False
+                X_train, X_test = X.iloc[:split], X.iloc[split:]
+                y_train, y_test = y.iloc[:split], y.iloc[split:]
+                if len(y_test) < 10 or len(y_train.unique()) < 2 or len(y_test.unique()) < 2:
+                    LOGGER.info("AI validation skipped: insufficient temporal holdout diversity.")
+                    return False
+
+                pos = int((y_train == 1).sum()); neg = int((y_train == 0).sum())
+                if pos < self.min_class_samples or neg < self.min_class_samples:
+                    return False
                 spw = float(neg / pos) if pos > 0 else 1.0
-                self.model.set_params(scale_pos_weight=spw)
-                Xs = self.scaler.fit_transform(X)
-                self.model.fit(Xs, y)
+                scaler = StandardScaler()
+                Xs_train = scaler.fit_transform(X_train)
+                Xs_test = scaler.transform(X_test)
+
+                candidate = XGBClassifier(
+                    n_estimators=120, max_depth=3, learning_rate=0.04,
+                    subsample=0.8, colsample_bytree=0.8, min_child_weight=3,
+                    reg_alpha=0.1, reg_lambda=1.5, scale_pos_weight=spw,
+                    eval_metric="logloss", random_state=42
+                )
+                candidate.fit(Xs_train, y_train)
+                val_acc = float((candidate.predict(Xs_test) == y_test).mean())
+                self.last_validation_accuracy = val_acc
+                # Do not activate a model that is worse than random on its temporal holdout.
+                if val_acc < 0.50:
+                    LOGGER.warning("AI temporal validation failed: {:.1%}".format(val_acc))
+                    return False
+
+                # Final fit uses all history only after temporal validation succeeds.
+                self.model = candidate
+                self.scaler = scaler
+                Xs_all = self.scaler.fit_transform(X)
+                self.model.fit(Xs_all, y)
                 self.is_trained = True
                 self.save()
-            await asyncio.to_thread(_train)
-            LOGGER.info("AI retrained on {} trades.".format(len(df)))
-            return True
+                LOGGER.info("AI validation {:.1%}; model trained on {} trades.".format(val_acc, len(X)))
+                return True
+
+            ok = await asyncio.to_thread(_train)
+            return bool(ok)
         except Exception as e:
-            LOGGER.error("Retrain error: " + str(e)); return False
+            LOGGER.error("Retrain error: " + str(e))
+            return False
         finally:
             self._training = False
 
@@ -1371,180 +1438,141 @@ def _pivot_points(H, L, order):
             pl.append((i, L[i]))
     return ph, pl
 
-def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h1_trend="NEUTRAL", h1_ob=[], h1_fvg=[], h1_liq=[], max_sl=2.0):
-    if len(klines) < 50: return None
-    closed = klines[:-1]
-    O = [float(k[1]) for k in closed]
-    H = [float(k[2]) for k in closed]
-    L = [float(k[3]) for k in closed]
-    C = [float(k[4]) for k in closed]
-    V = [float(k[5]) for k in closed]
-    live = float(klines[-1][4])
-
-    # Calculate all indicators
-    rsi = calc_rsi(C)
-    rsi_prev = calc_rsi(C[:-1]) if len(C) > 15 else rsi
-    atr = calc_atr(H, L, C)
-    pdi, mdi, adx = calc_dmi(H, L, C)
-    sma7 = sum(C[-7:]) / 7
-
-    co, ch, cl, cc, cv = O[-1], H[-1], L[-1], C[-1], V[-1]
-    bb = min(co, cc); bt = max(co, cc)
-    body = abs(cc - co); rng = ch - cl
-    if rng == 0 or body == 0 or atr == 0: return None  # محافظ ریاضی — بدون این تقسیم بر صفر می‌شود
-    uw = ch - bt; lw = bb - cl
-    spread_pct = (rng / cl) * 100  # فقط برای فیچر AI — فیلتر نیست
-
-    ph, pl = find_pivots(H, L)
-    trend = dow_trend(ph, pl)
-    avg_v20 = sum(V[-21:-1]) / 20 if len(V) >= 21 else cv
-    vol_spike = cv >= 1.2 * avg_v20
-
-    # ==========================================================
-    # Strategy 1: RSI+DMI Breakout (Advanced v2)
-    # Upgrades: EMA trend + Volume confirm + Dynamic ADX + Anti-Chase
-    # (MTF confirm in scanner, DI exit alert after signal)
-    # ==========================================================
-    rsi_len = 14
-    dmi_len = 14
-    adx_min = 25
-    di_lookback = 5
-    rsi_lookback = 20
-
-    # Need enough data
-    if len(C) >= max(rsi_len, dmi_len, rsi_lookback, di_lookback) + 1:
-        # Calculate RSI for lookback window
-        # RSI high/low از ۲۰ کندل «قبلی» (بدون کندل فعلی) تا بریک‌اوت واقعی اندازه شود
-        rsi_vals = [calc_rsi(C[:i+1]) for i in range(len(C)-rsi_lookback-1, len(C)-1)]
-        if len(rsi_vals) >= rsi_lookback:
-            rsi_hi = max(rsi_vals)
-            rsi_lo = min(rsi_vals)
-
-            # DI crossover check
-            pdi_prev = pdi
-            mdi_prev = mdi
-            if len(C) > di_lookback + dmi_len * 2:
-                pdi_prev, mdi_prev, _ = calc_dmi(H[:-di_lookback], L[:-di_lookback], C[:-di_lookback])
-
-            # ADX ساده: فقط باید از حداقل قدرت ترند بیشتر باشد
-            adx_ok = adx >= adx_min
-
-            s1_long = (adx_ok and pdi > mdi and pdi > pdi_prev and rsi > rsi_hi)
-            s1_short = (adx_ok and mdi > pdi and mdi > mdi_prev and rsi < rsi_lo)
-        else:
-            s1_long = s1_short = False
-    else:
-        s1_long = s1_short = False
-
-    # ==========================================================
-    # Strategy 2: Candle Setup (configurable + S/R proximity filter)
-    # ==========================================================
-    shadow_big = S2_SHADOW_BIG
-    shadow_small = S2_SHADOW_SMALL
-    s2_vol_ok = (avg_v20 > 0 and cv >= S2_VOLUME_RATIO * avg_v20)
-
-    # S/R proximity: LONG only near support, SHORT only near resistance
-    def _near_level(price, levels):
-        if not S2_SR_FILTER or not levels:
-            return True  # filter off or no levels found -> allow
-        return any(abs(price - lvl) / lvl * 100 <= S2_SR_PROXIMITY_PCT for lvl in levels if lvl > 0)
-
-    s2_near_support = _near_level(cl, htf_s)
-    s2_near_resistance = _near_level(ch, htf_r)
-
-    if body > 0:
-        lower_shadow = lw
-        upper_shadow = uw
-
-        s2_long = (lower_shadow >= shadow_big * body and
-                   upper_shadow <= shadow_small * body and
-                   cl < sma7 < bb and s2_vol_ok and s2_near_support)
-        s2_short = (upper_shadow >= shadow_big * body and
-                    lower_shadow <= shadow_small * body and
-                    bt < sma7 < ch and s2_vol_ok and s2_near_resistance)
-    else:
-        s2_long = s2_short = False
-
-    # ==========================================================
-    # Strategy 3: HH/LL Breakout with Volume (Swing High/Low)
-    # ==========================================================
-    swing_order = 5
-    vol_period = 20
-
-    if len(C) >= swing_order * 2 + 1 and len(V) >= vol_period:
-        hh = _swing_high(H, swing_order)
-        ll = _swing_low(L, swing_order)
-        avg_vol = sum(V[-vol_period:]) / vol_period
-        vol_ok = cv >= S3_VOLUME_RATIO * avg_vol
-
-        s3_long = (hh is not None and cc > hh and vol_ok)
-        s3_short = (ll is not None and cc < ll and vol_ok)
-
-        # --- Upgrade: SMA7 direction filter (breakout only with short-term trend) ---
-        # LONG only above SMA7, SHORT only below SMA7 - reduces fakeouts
-        if S3_SMA7_FILTER and (s3_long or s3_short):
-            if s3_long and cc < sma7:
-                s3_long = False
-            if s3_short and cc > sma7:
-                s3_short = False
-    else:
-        s3_long = s3_short = False
-
-    # ==========================================================
-    # Voting System (VOTES_NEEDED استراتژی باید همزمان تأیید کنند)
-    # ==========================================================
-    longs, shorts = [], []
-
-    if s1_long: longs.append("RSI+DMI Breakout")
-    if s2_long: longs.append("Candle Setup")
-    if s3_long: longs.append("HH/LL Breakout")
-
-    if s1_short: shorts.append("RSI+DMI Breakout")
-    if s2_short: shorts.append("Candle Setup")
-    if s3_short: shorts.append("HH/LL Breakout")
-
-    # Build signal
-    def build(direction, strategies, entry, sl, risk):
-        sl_pct = (risk / entry) * 100 if entry > 0 else 999
-        if sl_pct <= max_sl and risk > 0:
-            if direction == "LONG":
-                tp1 = round(entry + (risk * 2), 5)
-                tp2 = round(entry + (risk * 5), 5)
-                tp3 = round(entry + (risk * 7), 5)
-            else:
-                tp1 = round(entry - (risk * 2), 5)
-                tp2 = round(entry - (risk * 5), 5)
-                tp3 = round(entry - (risk * 7), 5)
-            return {
-                "strategy": " + ".join(strategies), "direction": direction,
-                "entry_price": entry, "stop_loss": round(sl, 5), "sl_percent": round(sl_pct, 2),
-                "tp1": tp1, "tp2": tp2, "tp3": tp3,
-                "rsi": rsi, "rsi_prev": rsi_prev, "adx": adx, "trend": trend, "sma7": round(sma7, 5),
-                "atr": atr, "live": live, "vol_spike": vol_spike,
-                "lower_wick_ratio": round(lw / rng, 4), "upper_wick_ratio": round(uw / rng, 4),
-                "price_to_sma7_ratio": round(cc / sma7, 4), "atr_pct": round((atr / cc) * 100, 4),
-                "spread_pct": round(spread_pct, 4), "vol_ratio": round(cv / avg_v20, 4) if avg_v20 > 0 else 1.0,
-                "trend_code": 1 if trend == "BULLISH" else (-1 if trend == "BEARISH" else 0),
-                "plus_di": pdi, "minus_di": mdi,
-                "h4_trend": h4_trend, "h1_trend": h1_trend,
-                "h1_ob_count": len(h1_ob), "h1_fvg_count": len(h1_fvg), "h1_liq_count": len(h1_liq)
-            }
+def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h1_trend="NEUTRAL",
+                   h1_ob=None, h1_fvg=None, h1_liq=None, max_sl=2.0):
+    """15m entry engine. 4H is directional bias, 1H is structure, 15m is execution."""
+    if not klines or len(klines) < 80:
         return None
+    h1_ob = h1_ob or []; h1_fvg = h1_fvg or []; h1_liq = h1_liq or []
+    closed = klines[:-1]  # never use the still-forming candle for a signal
+    O = [float(k[1]) for k in closed]; H = [float(k[2]) for k in closed]
+    L = [float(k[3]) for k in closed]; C = [float(k[4]) for k in closed]; V = [float(k[5]) for k in closed]
+    live = float(klines[-1][4])
+    rsi = calc_rsi(C); rsi_prev = calc_rsi(C[:-1]) if len(C) > 15 else rsi
+    atr = calc_atr(H, L, C); pdi, mdi, adx = calc_dmi(H, L, C)
+    sma7 = sum(C[-7:]) / 7.0
+    ema20 = calc_ema(C, 20) or sma7
+    co, ch, cl, cc, cv = O[-1], H[-1], L[-1], C[-1], V[-1]
+    body = abs(cc - co); rng = ch - cl
+    if rng <= 0 or body <= 0 or atr <= 0 or cc <= 0:
+        return None
+    uw = ch - max(co, cc); lw = min(co, cc) - cl
+    spread_pct = rng / max(cl, 1e-12) * 100.0
+    ph, pl = find_pivots(H, L); trend = dow_trend(ph, pl)
+    avg_v20 = sum(V[-21:-1]) / 20.0 if len(V) >= 21 else max(cv, 1.0)
+    vol_ratio = cv / avg_v20 if avg_v20 > 0 else 1.0
 
-    # VOTES_NEEDED استراتژی باید همزمان تأیید کنند — سیگنال ضعیف رد می‌شود
-    if len(longs) >= VOTES_NEEDED:
-        sl = max(cl, cc - 1.5 * atr)
-        risk = cc - sl
-        res = build("LONG", longs, cc, sl, risk)
-        if res and abs((live - cc) / cc) * 100 <= MAX_SLIPPAGE:
-            return res
-    if len(shorts) >= VOTES_NEEDED:
-        sl = min(ch, cc + 1.5 * atr)
-        risk = sl - cc
-        res = build("SHORT", shorts, cc, sl, risk)
-        if res and abs((cc - live) / cc) * 100 <= MAX_SLIPPAGE:
-            return res
-    return None
+    # ---------- helpers ----------
+    def rsi_history(n=20):
+        vals=[]
+        for i in range(max(15, len(C)-n-1), len(C)-1):
+            vals.append(calc_rsi(C[:i+1]))
+        return vals
+    def recent_di_cross(direction, lookback=S1_DI_CROSS_LOOKBACK):
+        # Calculate actual +DI/-DI crossover on completed candles only.
+        vals=[]
+        for cut in range(lookback, -1, -1):
+            hh, ll, cc2 = H[:-cut] if cut else H, L[:-cut] if cut else L, C[:-cut] if cut else C
+            if len(cc2) < 40: continue
+            pp, mm, _ = calc_dmi(hh, ll, cc2)
+            vals.append((pp, mm))
+        if len(vals) < 2: return False
+        for a,b in zip(vals[:-1], vals[1:]):
+            if direction == "LONG" and a[0] <= a[1] and b[0] > b[1]: return True
+            if direction == "SHORT" and a[1] <= a[0] and b[1] > b[0]: return True
+        return False
+    def near_level(price, levels, pct=1.5):
+        return any(lvl > 0 and abs(price-lvl)/lvl*100 <= pct for lvl in levels)
+    def range_regime():
+        if adx < RANGE_ADX_THRESHOLD: return True
+        r20=(max(H[-20:])-min(L[-20:]))/cc*100
+        atr_pct=atr/cc*100
+        return r20 < max(1.5*atr_pct, 1.0)
+
+    # ---------- Strategy 1: RSI + real DI cross + ADX + momentum ----------
+    rv = rsi_history(20); prev_hi = max(rv) if rv else rsi_prev; prev_lo = min(rv) if rv else rsi_prev
+    s1_long = (rsi >= S1_RSI_LONG and rsi > rsi_prev and rsi >= prev_hi and
+               pdi > mdi and adx >= S1_MIN_ADX and recent_di_cross("LONG") and
+               vol_ratio >= S1_MIN_VOLUME_RATIO and cc > ema20)
+    s1_short = (rsi <= S1_RSI_SHORT and rsi < rsi_prev and rsi <= prev_lo and
+                mdi > pdi and adx >= S1_MIN_ADX and recent_di_cross("SHORT") and
+                vol_ratio >= S1_MIN_VOLUME_RATIO and cc < ema20)
+
+    # ---------- Strategy 2: reversal candle + location + volume + prior candle ----------
+    shadow_big=S2_SHADOW_BIG; shadow_small=S2_SHADOW_SMALL
+    s2_vol_ok = vol_ratio >= S2_VOLUME_RATIO
+    s2_near_support = near_level(cl, htf_s, S2_SR_PROXIMITY_PCT) if S2_SR_FILTER else True
+    s2_near_resistance = near_level(ch, htf_r, S2_SR_PROXIMITY_PCT) if S2_SR_FILTER else True
+    close_pos = (cc-cl)/rng
+    prev_bear = O[-2] > C[-2] if len(C) >= 2 else False
+    prev_bull = O[-2] < C[-2] if len(C) >= 2 else False
+    s2_long = (lw >= shadow_big*body and uw <= shadow_small*body and close_pos >= 0.60 and
+               prev_bear and s2_vol_ok and s2_near_support and cc >= cl and cc <= ema20*1.01)
+    s2_short = (uw >= shadow_big*body and lw <= shadow_small*body and close_pos <= 0.40 and
+                prev_bull and s2_vol_ok and s2_near_resistance and cc >= ema20*0.99)
+
+    # ---------- Strategy 3: confirmed swing breakout + volume + body + anti-fakeout ----------
+    swing_order=5; hh=_swing_high(H, swing_order); ll=_swing_low(L, swing_order)
+    body_ratio=body/rng; range_market=range_regime()
+    s3_long = bool(hh is not None and cc > hh + S3_BREAKOUT_ATR_BUFFER*atr and
+                   vol_ratio >= S3_VOLUME_RATIO and body_ratio >= S3_MIN_BODY_RATIO and cc > sma7 and
+                   (cc-hh)/atr <= MAX_BREAKOUT_EXTENSION_ATR and not range_market)
+    s3_short = bool(ll is not None and cc < ll - S3_BREAKOUT_ATR_BUFFER*atr and
+                    vol_ratio >= S3_VOLUME_RATIO and body_ratio >= S3_MIN_BODY_RATIO and cc < sma7 and
+                    (ll-cc)/atr <= MAX_BREAKOUT_EXTENSION_ATR and not range_market)
+
+    # ---------- Direction must respect 4H bias; 1H structure is also required ----------
+    candidates=[]
+    for direction in ("LONG","SHORT"):
+        if direction == "LONG":
+            active=[(s1_long,S1_SCORE,"RSI+DMI Breakout"),(s2_long,S2_SCORE,"Candle Setup"),(s3_long,S3_SCORE,"HH/LL Breakout")]
+            if h4_trend != "BULLISH" or h1_trend != "BULLISH":
+                continue
+        else:
+            active=[(s1_short,S1_SCORE,"RSI+DMI Breakout"),(s2_short,S2_SCORE,"Candle Setup"),(s3_short,S3_SCORE,"HH/LL Breakout")]
+            if h4_trend != "BEARISH" or h1_trend != "BEARISH":
+                continue
+        score=sum(w for ok,w,_ in active if ok)
+        names=[name for ok,_,name in active if ok]
+        if not names: continue
+        score += MTF_4H_SCORE + MTF_1H_SCORE
+        if adx >= 25: score += 5
+        if vol_ratio >= 1.5: score += 5
+        if score >= MIN_SIGNAL_SCORE:
+            candidates.append((score,direction,names))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True); score,direction,names=candidates[0]
+
+    # Keep risk calculation unchanged in spirit: ATR-based structural stop, with max_sl guard.
+    if direction == "LONG":
+        structural = min(L[-3:])
+        sl = structural - 0.15*atr
+        if sl >= cc: sl = cc - 1.5*atr
+        risk = cc-sl
+    else:
+        structural = max(H[-3:])
+        sl = structural + 0.15*atr
+        if sl <= cc: sl = cc + 1.5*atr
+        risk = sl-cc
+    sl_pct=(risk/cc)*100 if cc>0 else 999
+    if risk <= 0 or sl_pct > max_sl: return None
+    tp_mult=(2.0,5.0,7.0)
+    if direction == "LONG": tp=[round(cc+risk*m,5) for m in tp_mult]
+    else: tp=[round(cc-risk*m,5) for m in tp_mult]
+    if abs((live-cc)/cc)*100 > MAX_SLIPPAGE: return None
+    return {
+        "strategy":" + ".join(names), "direction":direction, "entry_price":cc,
+        "stop_loss":round(sl,5), "sl_percent":round(sl_pct,2), "tp1":tp[0], "tp2":tp[1], "tp3":tp[2],
+        "rsi":rsi,"rsi_prev":rsi_prev,"adx":adx,"trend":trend,"sma7":round(sma7,5),"atr":atr,
+        "live":live,"vol_spike":vol_ratio>=1.2,"lower_wick_ratio":round(lw/rng,4),"upper_wick_ratio":round(uw/rng,4),
+        "price_to_sma7_ratio":round(cc/sma7,4),"atr_pct":round(atr/cc*100,4),"spread_pct":round(spread_pct,4),
+        "vol_ratio":round(vol_ratio,4),"trend_code":1 if trend=="BULLISH" else (-1 if trend=="BEARISH" else 0),
+        "plus_di":pdi,"minus_di":mdi,"h4_trend":h4_trend,"h1_trend":h1_trend,
+        "h1_ob_count":len(h1_ob),"h1_fvg_count":len(h1_fvg),"h1_liq_count":len(h1_liq),
+        "signal_score":round(score,1),"range_market":range_market
+    }
+
 # ==========================================================
 # 9. Telegram Manager (Signal Only + Feedback + Chart Analysis)
 # ==========================================================
@@ -1618,6 +1646,7 @@ class TelegramManager:
             "🪙 *Symbol |* `#{symbol}` |  {direction} {emoji} | {interval}\n"
             "🤖 *AI |* {conf} `{ai}`      💵 *Entry Price |* `{entry}`\n"
             "🎯 *Strategy |* {strategy}\n"
+            "📈 *Signal Score |* `{score}/100`\n"
             "📖 *Order Book*\n"
             "├ ⚖️ Imbalance | `{imb}`\n"
             "├ 📊 Depth | `{bid:,.0f}` / `{ask:,.0f}`\n"
@@ -1625,7 +1654,7 @@ class TelegramManager:
         ).format(
             symbol=symbol,
             direction=signal['direction'], emoji=dir_emoji,
-            strategy=signal['strategy'],
+            strategy=signal['strategy'], score=signal.get("signal_score", 0),
             interval=interval,
             entry=str(signal['entry_price']),
             conf=conf_emoji, ai="{:.0%}".format(ai_prob),
@@ -2465,53 +2494,53 @@ class SignalBot:
                         k1d = await fetch_klines(session, symbol, "1d")
                         htf_s, htf_r = htf_sr(k4h, k1d)
 
-                        # Filter: allowed timeframes only
-                        for interval in ALLOWED_TIMEFRAMES:
-                            klines = await fetch_klines(session, symbol, interval)
-                            if not klines:
-                                continue
+                        # ================= MTF PIPELINE =================
+                        # 4H = primary bias, 1H = market structure, 15M = entry only.
+                        interval = "15m"
+                        if ALLOWED_TIMEFRAMES and interval not in ALLOWED_TIMEFRAMES:
+                            LOGGER.debug("15m entry disabled by ALLOWED_TIMEFRAMES for {}".format(symbol))
+                            continue
+                        k4h_data = await fetch_klines(session, symbol, "4h")
+                        k1h_data = await fetch_klines(session, symbol, "1h")
+                        klines = await fetch_klines(session, symbol, "15m")
+                        if not k4h_data or not k1h_data or not klines:
+                            continue
+                        h4_trend, h4_levels, h4_ob = analyze_4h_direction(k4h_data)
+                        h1_trend, h1_breaks, h1_fvg, h1_liq, h1_ob = analyze_1h_structure(k1h_data)
+                        # Support/resistance for the 15m candle uses 4H + 1H structure.
+                        h1_h = [float(k[2]) for k in k1h_data[:-1]]; h1_l = [float(k[3]) for k in k1h_data[:-1]]
+                        h1_ph, h1_pl = find_pivots(h1_h, h1_l)
+                        sr_support = htf_s + [x[1] for x in h1_pl[-5:]]
+                        sr_resistance = htf_r + [x[1] for x in h1_ph[-5:]]
+                        sig = analyze_signal(klines, symbol, "15m", sr_support, sr_resistance,
+                                             h4_trend, h1_trend, h1_ob, h1_fvg, h1_liq, MAX_SL_PERCENT)
+                        if not sig:
+                            continue
 
-                            sig = analyze_signal(klines, symbol, interval, htf_s, htf_r, MAX_SL_PERCENT)
-                            if not sig:
-                                continue
-
-                            # Filter: BTC trend alignment (configurable) — با استثناها
-                            if FILTER_BTC_TREND and symbol != "BTCUSDT":
-                                _btc_ex = symbol.replace("USDT", "").replace("BUSD", "")
-                                if _btc_ex not in BTC_TREND_EXCEPTIONS:
-                                    if sig["direction"] == "LONG" and self.btc_trend == "BEARISH":
-                                        continue
-                                    if sig["direction"] == "SHORT" and self.btc_trend == "BULLISH":
-                                        continue
-
-                            # Use rounded timestamp to prevent duplicate signals within 5 min window
-                            ts_rounded = (int(klines[-2][0]) // 300000) * 300000
-                            alert_id = "{}_{}_{}_{}".format(symbol, interval, ts_rounded, sig['direction'])
-                            exists = await db_execute("SELECT 1 FROM signal_history WHERE alert_id = ?", (alert_id,))
-                            if exists:
-                                continue
-
-                            # Get MTF data
-                            k4h_data = await fetch_klines(session, symbol, "4h")
-                            k1h_data = await fetch_klines(session, symbol, "1h")
-
-                            h4_trend, h4_levels, h4_ob = analyze_4h_direction(k4h_data)
-                            h1_trend, h1_breaks, h1_fvg, h1_liq, h1_ob = analyze_1h_structure(k1h_data)
-
-                            # 🎯 فیلتر کیفیت قوی: حداقل یکی از تایم‌فریم‌های بالاتر (4H یا 1H) باید هم‌جهت سیگنال باشد
-                            if REQUIRE_MTF_ALIGNMENT:
-                                if sig["direction"] == "LONG" and h4_trend != "BULLISH" and h1_trend != "BULLISH":
-                                    LOGGER.info("MTF alignment rejected {} LONG: 4H={}, 1H={}".format(symbol, h4_trend, h1_trend))
+                        # BTC macro filter remains an additional market-wide veto.
+                        if FILTER_BTC_TREND and symbol != "BTCUSDT":
+                            _btc_ex = symbol.replace("USDT", "").replace("BUSD", "")
+                            if _btc_ex not in BTC_TREND_EXCEPTIONS:
+                                if sig["direction"] == "LONG" and self.btc_trend == "BEARISH":
                                     continue
-                                if sig["direction"] == "SHORT" and h4_trend != "BEARISH" and h1_trend != "BEARISH":
-                                    LOGGER.info("MTF alignment rejected {} SHORT: 4H={}, 1H={}".format(symbol, h4_trend, h1_trend))
+                                if sig["direction"] == "SHORT" and self.btc_trend == "BULLISH":
                                     continue
 
-                            # فقط یک سیگنال برای هر کوین در هر سیکل (اولین تایم‌فریمی که رد شد)
-                            _sent = await self.process_signal(session, symbol, interval, sig, h4_trend, h1_trend, h1_ob, h1_fvg, h1_liq)
-                            if _sent:
-                                break
-                            await asyncio.sleep(0.02)
+                        # Candle lock + persistent alert id: same 15m candle cannot create another signal.
+                        ts_rounded = int(klines[-2][0])
+                        alert_id = "{}_15m_{}_{}".format(symbol, ts_rounded, sig['direction'])
+                        exists = await db_execute("SELECT 1 FROM signal_history WHERE alert_id = ?", (alert_id,))
+                        if exists:
+                            continue
+                        if DUPLICATE_CANDLE_LOCK:
+                            _recent = await db_execute(
+                                "SELECT 1 FROM signal_history WHERE symbol=? AND direction=? AND interval='15m' AND timestamp >= datetime('now','-15 minutes') LIMIT 1",
+                                (symbol, sig['direction']))
+                            if _recent:
+                                continue
+
+                        _sent = await self.process_signal(session, symbol, "15m", sig, h4_trend, h1_trend, h1_ob, h1_fvg, h1_liq)
+                        await asyncio.sleep(0.02)
 
                     symbols = await self.get_symbols(session)
 
