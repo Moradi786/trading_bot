@@ -1537,6 +1537,8 @@ def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h
                     (ll-cc)/atr <= MAX_BREAKOUT_EXTENSION_ATR and not range_market)
 
     # ---------- Direction must respect 4H bias; 1H structure is also required ----------
+    # TL_STRICT_FILTERS=1 restores all five optional checks for strategy 4.
+    loose_tl = not tl.enabled("STRICT_FILTERS")
     candidates=[]
     for direction in ("LONG","SHORT"):
         if direction == "LONG":
@@ -1552,8 +1554,12 @@ def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h
         side = 1 if direction == "LONG" else -1
         book = None
         if paper is None or paper.permits(symbol, direction, cc):
-            book = tl.detect(O,H,L,C,ph,pl,atr,side,htf_r if side==1 else htf_s,max_sl)
+            book = tl.detect(O,H,L,C,ph,pl,atr,side,htf_r if side==1 else htf_s,
+                             float("inf") if loose_tl else max_sl)
         if book:
+            # A relaxed alert belongs solely to TL even when another pattern overlaps.
+            if loose_tl:
+                active = []
             active.append((True, 35, book["name"]))
         score=sum(w for ok,w,_ in active if ok)
         names=[name for ok,_,name in active if ok]
@@ -1561,7 +1567,7 @@ def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h
         score += MTF_4H_SCORE + MTF_1H_SCORE
         if adx >= 25: score += 5
         if vol_ratio >= 1.5: score += 5
-        if score >= MIN_SIGNAL_SCORE:
+        if (book and loose_tl) or score >= MIN_SIGNAL_SCORE:
             candidates.append((min(score,100),direction,names,book))
     if not candidates:
         return None
@@ -1582,16 +1588,17 @@ def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h
         sl = book["stop"]
         risk = abs(cc-sl)
     sl_pct=(risk/cc)*100 if cc>0 else 999
-    if risk <= 0 or sl_pct > max_sl: return None
+    relaxed = bool(book and loose_tl)
+    if risk <= 0 or (not relaxed and sl_pct > max_sl): return None
     tp_mult=(2.0,5.0,7.0)
     if direction == "LONG": tp=[round(cc+risk*m,5) for m in tp_mult]
     else: tp=[round(cc-risk*m,5) for m in tp_mult]
     if book:
         tp = book["targets"]
-    if abs((live-cc)/cc)*100 > MAX_SLIPPAGE: return None
+    if not relaxed and abs((live-cc)/cc)*100 > MAX_SLIPPAGE: return None
     return {
         "strategy":" + ".join(names), "direction":direction, "entry_price":cc,
-        "book":book, "stop_loss":sl if book else round(sl,5), "sl_percent":round(sl_pct,2), "tp1":tp[0], "tp2":tp[1], "tp3":tp[2],
+        "book":book, "tl_relaxed":relaxed, "stop_loss":sl if book else round(sl,5), "sl_percent":round(sl_pct,2), "tp1":tp[0], "tp2":tp[1], "tp3":tp[2],
         "rsi":rsi,"rsi_prev":rsi_prev,"adx":adx,"trend":trend,"sma7":round(sma7,5),"atr":atr,
         "live":live,"vol_spike":vol_ratio>=1.2,"lower_wick_ratio":round(lw/rng,4),"upper_wick_ratio":round(uw/rng,4),
         "price_to_sma7_ratio":round(cc/sma7,4),"atr_pct":round(atr/cc*100,4),"spread_pct":round(spread_pct,4),
@@ -2215,7 +2222,7 @@ class SignalBot:
             LOGGER.error("Dedup DB check error: " + str(_e))
 
         # ⛔ News blackout: no signals around FOMC / manual major events
-        _blk, _blk_ev = news_blackout_active()
+        _blk, _blk_ev = (False, None) if signal.get("tl_relaxed") else news_blackout_active()
         if _blk:
             LOGGER.info("Skipping {} {}: news blackout active (event {})".format(
                 symbol, signal["direction"], _blk_ev))
@@ -2223,7 +2230,7 @@ class SignalBot:
 
         # 📰 News sentiment (CryptoPanic) - cached per symbol, used by block filter AND AI boost
         _ratio, _votes = None, 0
-        if (NEWS_SENTIMENT_FILTER or NEWS_AI_SCORE) and CRYPTOPANIC_API_KEY:
+        if not signal.get("tl_relaxed") and (NEWS_SENTIMENT_FILTER or NEWS_AI_SCORE) and CRYPTOPANIC_API_KEY:
             try:
                 if not hasattr(self, "_news_cache"):
                     self._news_cache = {}
@@ -2585,7 +2592,7 @@ class SignalBot:
                             continue
 
                         # BTC macro filter remains an additional market-wide veto.
-                        if FILTER_BTC_TREND and symbol != "BTCUSDT":
+                        if not sig.get("tl_relaxed") and FILTER_BTC_TREND and symbol != "BTCUSDT":
                             _btc_ex = symbol.replace("USDT", "").replace("BUSD", "")
                             if _btc_ex not in BTC_TREND_EXCEPTIONS:
                                 if sig["direction"] == "LONG" and self.btc_trend == "BEARISH":
