@@ -1123,6 +1123,12 @@ class ChartGenerator:
     def generate_chart_image(df: pd.DataFrame, symbol: str, signal: dict) -> bytes:
         fig, ax = plt.subplots(figsize=(10, 5), dpi=100)
         ax.plot(df.index, df["close"], label="Price", color="#1f77b4", linewidth=1.5)
+        book = signal.get("book")
+        if book and len(df)>1:
+            span = min(len(df)-1, book["length"]-1)
+            ax.plot([df.index[-span-1], df.index[-1]],
+                    [book["line"]-span*book["slope"], book["line"]],
+                    color="purple", label="Trendline", linewidth=1.5)
         entry = signal.get("entry_price", signal.get("entry", 0))
         sl = signal.get("stop_loss", signal.get("sl", 0))
         tp1 = signal.get("tp1", 0)
@@ -1438,8 +1444,11 @@ def _pivot_points(H, L, order):
             pl.append((i, L[i]))
     return ph, pl
 
+import trendline_book as tl
+
+
 def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h1_trend="NEUTRAL",
-                   h1_ob=None, h1_fvg=None, h1_liq=None, max_sl=2.0):
+                   h1_ob=None, h1_fvg=None, h1_liq=None, max_sl=2.0, paper=None):
     """15m entry engine. 4H is directional bias, 1H is structure, 15m is execution."""
     if not klines or len(klines) < 80:
         return None
@@ -1454,7 +1463,7 @@ def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h
     ema20 = calc_ema(C, 20) or sma7
     co, ch, cl, cc, cv = O[-1], H[-1], L[-1], C[-1], V[-1]
     body = abs(cc - co); rng = ch - cl
-    if rng <= 0 or body <= 0 or atr <= 0 or cc <= 0:
+    if rng <= 0 or atr <= 0 or cc <= 0:
         return None
     uw = ch - max(co, cc); lw = min(co, cc) - cl
     spread_pct = rng / max(cl, 1e-12) * 100.0
@@ -1532,6 +1541,14 @@ def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h
             active=[(s1_short,S1_SCORE,"RSI+DMI Breakout"),(s2_short,S2_SCORE,"Candle Setup"),(s3_short,S3_SCORE,"HH/LL Breakout")]
             if h4_trend != "BEARISH" or h1_trend != "BEARISH":
                 continue
+        if body == 0:
+            active = []
+        side = 1 if direction == "LONG" else -1
+        book = None
+        if paper is None or paper.permits(symbol, direction, cc):
+            book = tl.detect(O,H,L,C,ph,pl,atr,side,htf_r if side==1 else htf_s,max_sl)
+        if book:
+            active.append((True, 35, book["name"]))
         score=sum(w for ok,w,_ in active if ok)
         names=[name for ok,_,name in active if ok]
         if not names: continue
@@ -1539,10 +1556,10 @@ def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h
         if adx >= 25: score += 5
         if vol_ratio >= 1.5: score += 5
         if score >= MIN_SIGNAL_SCORE:
-            candidates.append((score,direction,names))
+            candidates.append((min(score,100),direction,names,book))
     if not candidates:
         return None
-    candidates.sort(reverse=True); score,direction,names=candidates[0]
+    candidates.sort(reverse=True); score,direction,names,book=candidates[0]
 
     # Keep risk calculation unchanged in spirit: ATR-based structural stop, with max_sl guard.
     if direction == "LONG":
@@ -1555,15 +1572,20 @@ def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h
         sl = structural + 0.15*atr
         if sl <= cc: sl = cc + 1.5*atr
         risk = sl-cc
+    if book:
+        sl = book["stop"]
+        risk = abs(cc-sl)
     sl_pct=(risk/cc)*100 if cc>0 else 999
     if risk <= 0 or sl_pct > max_sl: return None
     tp_mult=(2.0,5.0,7.0)
     if direction == "LONG": tp=[round(cc+risk*m,5) for m in tp_mult]
     else: tp=[round(cc-risk*m,5) for m in tp_mult]
+    if book:
+        tp = book["targets"]
     if abs((live-cc)/cc)*100 > MAX_SLIPPAGE: return None
     return {
         "strategy":" + ".join(names), "direction":direction, "entry_price":cc,
-        "stop_loss":round(sl,5), "sl_percent":round(sl_pct,2), "tp1":tp[0], "tp2":tp[1], "tp3":tp[2],
+        "book":book, "stop_loss":sl if book else round(sl,5), "sl_percent":round(sl_pct,2), "tp1":tp[0], "tp2":tp[1], "tp3":tp[2],
         "rsi":rsi,"rsi_prev":rsi_prev,"adx":adx,"trend":trend,"sma7":round(sma7,5),"atr":atr,
         "live":live,"vol_spike":vol_ratio>=1.2,"lower_wick_ratio":round(lw/rng,4),"upper_wick_ratio":round(uw/rng,4),
         "price_to_sma7_ratio":round(cc/sma7,4),"atr_pct":round(atr/cc*100,4),"spread_pct":round(spread_pct,4),
@@ -1670,7 +1692,9 @@ class TelegramManager:
                 InlineKeyboardButton("❌ Bad Signal | سیگنال بد", callback_data="bad|" + alert_id)
             ]
         ])
-        await self.send(msg, reply_markup=kb)
+        if signal.get("book"):
+            msg += tl.summary(signal)
+        return await self.send(msg, reply_markup=kb)
 
     async def notify_feedback(self, alert_id, feedback_type):
         label = "Good signal (AI learning) ✅ | سیگنال خوب (یادگیری AI)" if feedback_type == "good" else "Bad signal (AI learning) ❌ | سیگنال بد (یادگیری AI)"
@@ -1876,6 +1900,7 @@ class TelegramManager:
 # ==========================================================
 class SignalBot:
     def __init__(self):
+        self.paper = tl.Paper()
         self.ai = AIEngine()
         self.chart_analyzer = ChartImageAnalyzer(GEMINI_API_KEY)
         self.tg = TelegramManager(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, self.chart_analyzer, self.ai, ALLOWED_USER_IDS)
@@ -2378,7 +2403,8 @@ class SignalBot:
         gemini_result = None
         if self.chart_analyzer.client:
             try:
-                df = klines_to_df(await fetch_klines(session, symbol, interval))
+                chart_rows = await fetch_klines(session, symbol, interval)
+                df = klines_to_df(chart_rows[:-1] if chart_rows and signal.get("book") else chart_rows)
                 if df is not None and not df.empty:
                     chart_bytes = ChartGenerator.generate_chart_image(df, symbol, signal)
                     gemini_result = await self.chart_analyzer.analyze_chart_image(chart_bytes)
@@ -2426,8 +2452,8 @@ class SignalBot:
             self._last_signal_time = {}
         self._last_signal_time["{}_{}".format(symbol, signal["direction"])] = time.time()
 
-        await self.tg.notify_signal(signal, symbol, interval, prob, conf_label, ob, self.btc_trend, alert_id, gemini_result, ob_conf, ob_quality_reason)
-        return True  # ✅ سیگنال با موفقیت ارسال شد — برای جلوگیری از تکراری بین تایم‌فریم‌ها
+        delivered = await self.tg.notify_signal(signal, symbol, interval, prob, conf_label, ob, self.btc_trend, alert_id, gemini_result, ob_conf, ob_quality_reason)
+        return delivered is not None  # ✅ سیگنال با موفقیت ارسال شد — برای جلوگیری از تکراری بین تایم‌فریم‌ها
 
     async def scanner_loop(self):
         async with aiohttp.ClientSession() as session:
@@ -2505,6 +2531,8 @@ class SignalBot:
                         klines = await fetch_klines(session, symbol, "15m")
                         if not k4h_data or not k1h_data or not klines:
                             continue
+                        for note in self.paper.update(symbol, klines[:-1]):
+                            await self.tg.send("📝 Paper | " + note)
                         h4_trend, h4_levels, h4_ob = analyze_4h_direction(k4h_data)
                         h1_trend, h1_breaks, h1_fvg, h1_liq, h1_ob = analyze_1h_structure(k1h_data)
                         # Support/resistance for the 15m candle uses 4H + 1H structure.
@@ -2513,7 +2541,7 @@ class SignalBot:
                         sr_support = htf_s + [x[1] for x in h1_pl[-5:]]
                         sr_resistance = htf_r + [x[1] for x in h1_ph[-5:]]
                         sig = analyze_signal(klines, symbol, "15m", sr_support, sr_resistance,
-                                             h4_trend, h1_trend, h1_ob, h1_fvg, h1_liq, MAX_SL_PERCENT)
+                                             h4_trend, h1_trend, h1_ob, h1_fvg, h1_liq, MAX_SL_PERCENT, self.paper)
                         if not sig:
                             continue
 
@@ -2540,6 +2568,8 @@ class SignalBot:
                                 continue
 
                         _sent = await self.process_signal(session, symbol, "15m", sig, h4_trend, h1_trend, h1_ob, h1_fvg, h1_liq)
+                        if _sent and sig.get("book"):
+                            self.paper.record(symbol, sig, ts_rounded)
                         await asyncio.sleep(0.02)
 
                     symbols = await self.get_symbols(session)
