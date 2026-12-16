@@ -24,6 +24,7 @@ import matplotlib.pyplot as plt
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
 import joblib
+from telegram.error import Conflict
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from aiohttp import web
@@ -1716,10 +1717,30 @@ class TelegramManager:
 
 
     async def command_listener(self):
+        # Let the previous Render instance drain before taking over long polling.
+        # This runs in its own task, so outgoing signals are not delayed.
+        if os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID"):
+            await asyncio.sleep(40)
         last_id = 0
+        delay = 10
+        ready = False
         while True:
             try:
-                updates = await self.bot.get_updates(offset=last_id + 1, timeout=5, allowed_updates=["message", "callback_query"])
+                try:
+                    updates = await self.bot.get_updates(
+                        offset=last_id + 1, timeout=5,
+                        allowed_updates=["message", "callback_query"])
+                except Conflict as exc:
+                    ready = False
+                    cause = "webhook" if "webhook" in str(exc).lower() else "another poller"
+                    LOGGER.warning("Telegram polling conflict (%s), retry in %ds", cause, delay)
+                    await asyncio.sleep(delay)
+                    delay = min(120, delay * 2)
+                    continue
+                if not ready:
+                    LOGGER.info("Telegram polling ready: getUpdates succeeded")
+                    ready = True
+                delay = 10
                 for u in updates:
                     last_id = u.update_id
 
