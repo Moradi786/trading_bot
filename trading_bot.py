@@ -40,6 +40,7 @@ except ImportError:
 # ==========================================================
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 LOGGER = logging.getLogger("SignalBot")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # avoid Telegram token URLs in info logs
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
@@ -564,7 +565,7 @@ async def fetch_klines(session, symbol, interval):
     else:
         exchanges_to_try = KLINES_EXCHANGES
 
-    for ex in sorted(exchanges_to_try, key=lambda x: x["weight"], reverse=True):
+    for ex in sorted(exchanges_to_try, key=lambda x: ("Binance" in x["name"], -x["weight"])):
         if _binance_skip(ex):
             continue
         try:
@@ -578,8 +579,8 @@ async def fetch_klines(session, symbol, interval):
                     if klines and len(klines) >= 50:
                         ok, _ = validate_klines(klines, symbol)
                         if ok: return klines
-                elif r.status == 418:
-                    _mark_binance_banned()
+                elif r.status in (418, 429) and "Binance" in ex["name"]:
+                    _mark_binance_banned(r)
         except: pass
         await asyncio.sleep(0.05)
     return None
@@ -654,10 +655,14 @@ def _binance_skip(ex):
         return False
     return time.time() < _binance_ban_until
 
-def _mark_binance_banned():
+def _mark_binance_banned(r):
     global _binance_ban_until
-    _binance_ban_until = time.time() + BINANCE_BAN_SECONDS
-    LOGGER.warning("Binance 418 → backoff {}s".format(BINANCE_BAN_SECONDS))
+    value = r.headers.get("Retry-After", "").strip()
+    seconds = int(value) if value.isdecimal() and len(value)<=10 else 0
+    delay = max(seconds, BINANCE_BAN_SECONDS, 3600 if r.status == 418 else 60)
+    _binance_ban_until = max(_binance_ban_until, time.time()+delay)
+    LOGGER.warning("Binance HTTP %s, using alternate feeds for %ss", r.status, delay)
+
 
 def _parse_bybit_ob(data):
     try:
@@ -702,7 +707,7 @@ async def fetch_order_book(session, symbol, limit=50):
     else:
         ob_to_try = OB_EXCHANGES
 
-    for ex in ob_to_try:
+    for ex in sorted(ob_to_try, key=lambda x: "Binance" in x["name"]):
         if _binance_skip(ex):
             continue
         for attempt in range(2):
@@ -718,8 +723,8 @@ async def fetch_order_book(session, symbol, limit=50):
                             return bids, asks, ex["name"]
                         else:
                             LOGGER.warning("{} OB shallow for {}: bids={}, asks={}".format(ex['name'], symbol, len(bids), len(asks)))
-                    elif r.status == 418:
-                        _mark_binance_banned()
+                    elif r.status in (418, 429) and "Binance" in ex["name"]:
+                        _mark_binance_banned(r)
                         break
                     else:
                         LOGGER.warning("{} OB HTTP {} for {}".format(ex['name'], r.status, symbol))
@@ -1274,7 +1279,7 @@ class AIEngine:
             return False
         self._training = True
         try:
-            df = await db_fetch_df("SELECT * FROM trade_features WHERE outcome IS NOT NULL ORDER BY timestamp ASC, id ASC")
+            df = await db_fetch_df("SELECT * FROM trade_features WHERE outcome IS NOT NULL ORDER BY id ASC")
             if len(df) < self.min_samples or len(df["outcome"].unique()) < 2:
                 LOGGER.info("Not enough data for training ({}, need at least {}).".format(len(df), self.min_samples))
                 return False
@@ -2009,6 +2014,42 @@ class SignalBot:
             await self.ai.retrain()
             LOGGER.info("AI retrained from {} auto-learned results 🧠".format(labeled))
 
+    async def paxg_volume(self, session):
+        try:
+            url = "https://api.bybit.com/v5/market/tickers"
+            async with session.get(url, params={"category":"spot", "symbol":"PAXGUSDT"}, timeout=10) as r:
+                if r.status == 200:
+                    data = await r.json()
+                    for row in data.get("result", {}).get("list", []):
+                        if row.get("symbol") == "PAXGUSDT" and float(row["lastPrice"]) > 0:
+                            volume = float(row["turnover24h"])
+                            if 0 < volume < float("inf"):
+                                LOGGER.info("PAXGUSDT loaded from Bybit spot")
+                                return volume
+        except Exception as exc:
+            LOGGER.warning("Bybit PAXG unavailable: %s", type(exc).__name__)
+        if not COINMARKETCAP_API_KEY or getattr(self, "_cmc_auth_failed", False):
+            return 0
+        try:
+            headers = {"X-CMC_PRO_API_KEY": COINMARKETCAP_API_KEY.strip()}
+            async with session.get(COINMARKETCAP_URL, headers=headers,
+                                   params={"symbol":"PAXG","convert":"USD"}, timeout=15) as r:
+                if r.status in (401,403):
+                    self._cmc_auth_failed = True
+                    LOGGER.warning("CMC authorization failed. Check COINMARKETCAP_API_KEY before restart.")
+                elif r.status == 200:
+                    asset = (await r.json())["data"]["PAXG"]
+                    if isinstance(asset,list):
+                        asset = asset[0]
+                    quote = asset["quote"]["USD"]
+                    if float(quote["price"])>0:
+                        return float(quote["volume_24h"])
+                else:
+                    LOGGER.warning("CMC HTTP %s", r.status)
+        except Exception as exc:
+            LOGGER.warning("PAXG quote unavailable: %s", type(exc).__name__)
+        return 0
+
     async def get_symbols(self, session):
         now = time.time()
         if now - self.symbol_cache["last_update"] > 300 or not self.symbol_cache["symbols"]:
@@ -2016,30 +2057,33 @@ class SignalBot:
             vols = {}
             
             # === ۱. گرفتن کریپتوها از Binance Futures ===
-            try:
-                url = BINANCE_FUTURES_TICKER_URL
-                async with session.get(url, timeout=15) as r:
-                    if r.status == 200:
-                        data = await r.json()
-                        btc_p = next((float(x["lastPrice"]) for x in data if x.get("symbol") == "BTCUSDT"), 60000)
-                        min_vol_usdt = MIN_BTC_VOLUME * btc_p
+            if not _binance_skip({"name":"Binance"}):
+                try:
+                    url = BINANCE_FUTURES_TICKER_URL
+                    async with session.get(url, timeout=15) as r:
+                        if r.status == 200:
+                            data = await r.json()
+                            btc_p = next((float(x["lastPrice"]) for x in data if x.get("symbol") == "BTCUSDT"), 60000)
+                            min_vol_usdt = MIN_BTC_VOLUME * btc_p
 
-                        for x in data:
-                            sym = x["symbol"]
-                            # فقط کریپتوهای USDT
-                            if not sym.endswith("USDT"):
-                                continue
+                            for x in data:
+                                sym = x["symbol"]
+                                # فقط کریپتوهای USDT
+                                if not sym.endswith("USDT"):
+                                    continue
 
-                            qv = float(x.get("quoteVolume", 0))
-                            if qv >= min_vol_usdt:
-                                syms.append(sym)
-                                vols[sym] = qv
-                        LOGGER.info("{} crypto symbols loaded from Binance (24h vol > {} BTC = {:,.0f} USDT).".format(
-                            len(syms), MIN_BTC_VOLUME, min_vol_usdt))
-                    else:
-                        LOGGER.error("Failed to fetch Binance 24hr ticker: HTTP {}".format(r.status))
-            except Exception as e:
-                LOGGER.error("Binance symbol fetch error: " + str(e))
+                                qv = float(x.get("quoteVolume", 0))
+                                if qv >= min_vol_usdt:
+                                    syms.append(sym)
+                                    vols[sym] = qv
+                            LOGGER.info("{} crypto symbols loaded from Binance (24h vol > {} BTC = {:,.0f} USDT).".format(
+                                len(syms), MIN_BTC_VOLUME, min_vol_usdt))
+                        elif r.status in (418, 429):
+                            _mark_binance_banned(r)
+                        else:
+                            LOGGER.error("Failed to fetch Binance 24hr ticker: HTTP {}".format(r.status))
+                except Exception as e:
+                    LOGGER.error("Binance symbol fetch error: " + str(e))
 
             # === ۱.ب) Fallback: اگر Binance بلاک بود، از Bybit ===
             if not syms:
@@ -2095,39 +2139,13 @@ class SignalBot:
                 except Exception as e:
                     LOGGER.error("OKX symbol fallback error: " + str(e))
 
-            # === ۲. گرفتن PAX Gold از CoinMarketCap ===
-            if COINMARKETCAP_API_KEY:
-                try:
-                    cmc_url = COINMARKETCAP_URL
-                    headers = {
-                        "X-CMC_PRO_API_KEY": COINMARKETCAP_API_KEY,
-                        "Accept": "application/json"
-                    }
-                    params = {
-                        "symbol": "PAXG",
-                        "convert": "USD"
-                    }
-                    async with session.get(cmc_url, headers=headers, params=params, timeout=15) as r:
-                        if r.status == 200:
-                            data = await r.json()
-                            paxg_data = data.get("data", {}).get("PAXG", {})
-                            quote = paxg_data.get("quote", {}).get("USD", {})
-                            price = quote.get("price", 0)
-                            volume_24h = quote.get("volume_24h", 0)
-                            
-                            if price > 0:
-                                paxg_symbol = "PAXGUSDT"
-                                if paxg_symbol not in syms:
-                                    syms.append(paxg_symbol)
-                                    vols[paxg_symbol] = volume_24h
-                                    LOGGER.info("PAX Gold added from CMC: price=${:,.2f}, vol=${:,.0f}".format(price, volume_24h))
-                        else:
-                            LOGGER.warning("CMC API returned HTTP {}".format(r.status))
-                except Exception as e:
-                    LOGGER.error("CoinMarketCap PAXG fetch error: " + str(e))
-            else:
-                LOGGER.warning("COINMARKETCAP_API_KEY not set, skipping PAXG")
-            
+            # Prefer an exchange quote. CMC is optional and only used as fallback.
+            if "PAXGUSDT" not in syms:
+                volume = await self.paxg_volume(session)
+                if volume > 0:
+                    syms.append("PAXGUSDT")
+                    vols["PAXGUSDT"] = volume
+
             self.symbol_cache = {"symbols": syms, "last_update": now, "volumes": vols}
             LOGGER.info("Total symbols loaded: {} (Crypto + PAXG Gold)".format(len(syms)))
             if syms:
