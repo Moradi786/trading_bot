@@ -53,13 +53,18 @@ def classify(rows, i, j, y, slope, atr, mixed, d):
         return "Breakout"
 
 
-def setup(rows, atr, d, highs, lows):
+def setup(rows, atr, d, highs, lows, select):
     t = len(rows)-1
     # Only use pivots already confirmed before the setup bar.
     lows = [(i,y) for i,y in lows if i+3 < t][-6:]
     highs = [(i,y) for i,y in highs if i+3 < t][-6:]
     pats = patterns(rows)
-    select = os.getenv("TL_CANDLE","any").lower()
+    if select == "flex":
+        o,h,l,c = rows[-1]
+        # Mirrored shorts: bearish close in lower half. Fake still needs patterns().
+        if not pats and c > o and c >= (h+l)/2:
+            pats = ["Directional"]
+        select = "any"
     if select != "off" and not any(select in ("any",p.lower()) for p in pats):
         return
     o,h,l,c = rows[-1]
@@ -88,6 +93,15 @@ def setup(rows, atr, d, highs, lows):
 
 
 def detect(O,H,L,C,ph,pl,atr,d,levels,max_sl):
+    select = os.getenv("TL_CANDLE", "flex").lower()
+    # Keep existing patterns and their stops ahead of additional setups.
+    args = (O,H,L,C,ph,pl,atr,d,levels,max_sl)
+    if select == "flex":
+        return _detect(*args, "any") or _detect(*args, "flex")
+    return _detect(*args, select)
+
+
+def _detect(O,H,L,C,ph,pl,atr,d,levels,max_sl,select):
     if not enabled("ENABLED","1") or atr<=0 or len(C)<25:
         return
     rows = list(zip(O,H,L,C)) if d==1 else [(-o,-l,-h,-c) for o,h,l,c in zip(O,H,L,C)]
@@ -101,7 +115,7 @@ def detect(O,H,L,C,ph,pl,atr,d,levels,max_sl):
                 for k,(_,h,l,_) in enumerate(sample[-14:],end-14))/14
         if a<=0:
             continue
-        s = setup(sample,a,d,highs,lows)
+        s = setup(sample,a,d,highs,lows,select)
         if not s:
             continue
         direct = fast or s["kind"]=="Breakout"
