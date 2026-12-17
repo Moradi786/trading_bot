@@ -342,6 +342,24 @@ async def db_execute(query: str, params: tuple = ()):
 async def db_fetch_df(query: str, params: tuple = ()) -> pd.DataFrame:
     return await asyncio.to_thread(_sync_fetch_df, query, params)
 
+async def record_feedback(alert_id, feedback, *, automatic=False):
+    # The trigger updates the paired outcome in the same SQL statement.
+    sql = "UPDATE signal_history SET feedback=? WHERE alert_id=?"
+    if automatic:
+        sql += " AND feedback IS NULL"
+    await db_execute(sql, (feedback, alert_id))
+    rows = await db_execute("""
+        SELECT h.feedback, f.outcome FROM signal_history h
+        LEFT JOIN trade_features f ON f.alert_id=h.alert_id
+        WHERE h.alert_id=?""", (alert_id,))
+    if not rows or rows[0][0] != feedback:
+        return False
+    if rows[0][1] != int(feedback == "good"):
+        LOGGER.warning("Feedback has no matched training row: %s", alert_id)
+        return False
+    return True
+
+
 async def init_database():
     queries = [
         """CREATE TABLE IF NOT EXISTS trade_features (
@@ -377,7 +395,7 @@ async def init_database():
             "lower_wick_ratio REAL", "upper_wick_ratio REAL", "trend_code INTEGER",
             "adx REAL", "plus_di REAL", "minus_di REAL",
             "price_to_sma7_ratio REAL", "atr_pct REAL", "orderbook_imbalance REAL",
-            "outcome INTEGER DEFAULT NULL",
+            "outcome INTEGER DEFAULT NULL", "alert_id TEXT",
         ],
         "signal_history": [
             "interval TEXT", "direction TEXT", "strategy TEXT",
@@ -402,6 +420,42 @@ async def init_database():
                     LOGGER.info("Migrated: added column {} to {}".format(_name, _t))
                 except Exception as _e:
                     LOGGER.error("Migration ALTER failed {} {}: {}".format(_t, _name, _e))
+    await db_execute("CREATE UNIQUE INDEX IF NOT EXISTS features_by_alert ON trade_features(alert_id)")
+    await db_execute("""
+        CREATE TRIGGER IF NOT EXISTS link_signal_feedback_v1
+        AFTER UPDATE OF feedback ON signal_history
+        WHEN NEW.feedback IN ('good','bad')
+        BEGIN
+            UPDATE trade_features SET outcome = CASE NEW.feedback WHEN 'good' THEN 1 ELSE 0 END
+            WHERE alert_id = NEW.alert_id;
+        END""")
+    # Legacy rows have independent sequences. Require an exact one-to-one
+    # fingerprint in both tables. Never guess based on insertion order.
+    await db_execute("""
+        WITH unique_features AS (
+            SELECT min(id) AS fid, symbol, rsi, adx FROM trade_features
+            WHERE rsi > 0 AND adx > 0
+            GROUP BY symbol,rsi,adx HAVING count(*)=1
+        ), unique_history AS (
+            SELECT min(alert_id) AS aid, symbol, rsi, adx FROM signal_history
+            GROUP BY symbol,rsi,adx HAVING count(*)=1
+        ), pairs AS (
+            SELECT fid, aid FROM unique_features JOIN unique_history USING(symbol,rsi,adx)
+            WHERE aid IS NOT NULL AND NOT EXISTS
+                (SELECT 1 FROM trade_features WHERE alert_id=aid)
+        )
+        UPDATE trade_features SET alert_id=(SELECT aid FROM pairs WHERE fid=trade_features.id)
+        WHERE alert_id IS NULL AND id IN (SELECT fid FROM pairs)""")
+    await db_execute("""
+        UPDATE trade_features SET outcome=(
+            SELECT CASE feedback WHEN 'good' THEN 1 WHEN 'bad' THEN 0 END
+            FROM signal_history WHERE signal_history.alert_id=trade_features.alert_id)
+        WHERE alert_id IS NOT NULL""")
+    counts = await db_execute("""
+        SELECT count(*), count(f.outcome) FROM signal_history h
+        LEFT JOIN trade_features f ON h.alert_id=f.alert_id
+        WHERE h.feedback IN ('good','bad')""")
+    LOGGER.info("Training links: %d labeled, %d unmatched", counts[0][1], counts[0][0]-counts[0][1])
     for k in ["total_signals","feedback_good","feedback_bad","ob_rejected","spread_rejected",
               "ob_quality_rejected","ob_depth_rejected","ob_stop_hunt_rejected","ob_slippage_rejected","volume_rejected"]:
         await db_execute("INSERT OR IGNORE INTO bot_stats (key, value) VALUES (?, 0)", (k,))
@@ -1280,7 +1334,7 @@ class AIEngine:
             return False
         self._training = True
         try:
-            df = await db_fetch_df("SELECT * FROM trade_features WHERE outcome IS NOT NULL ORDER BY id ASC")
+            df = await db_fetch_df("SELECT * FROM trade_features WHERE alert_id IS NOT NULL AND outcome IS NOT NULL ORDER BY id ASC")
             if len(df) < self.min_samples or len(df["outcome"].unique()) < 2:
                 LOGGER.info("Not enough data for training ({}, need at least {}).".format(len(df), self.min_samples))
                 return False
@@ -1720,7 +1774,7 @@ class TelegramManager:
         return await self.send(msg, reply_markup=kb)
 
     async def notify_feedback(self, alert_id, feedback_type):
-        label = "Good signal (AI learning) ✅ | سیگنال خوب (یادگیری AI)" if feedback_type == "good" else "Bad signal (AI learning) ❌ | سیگنال بد (یادگیری AI)"
+        label = "Good signal (sample recorded) ✅ | سیگنال خوب (نمونه ثبت شد)" if feedback_type == "good" else "Bad signal (sample recorded) ❌ | سیگنال بد (نمونه ثبت شد)"
         m = await self.send("Feedback recorded | بازخورد ثبت شد: " + label)
         # 🗑️ بعد از ۳ ثانیه خودش حذف شود تا چت پر نشود
         if m:
@@ -1832,17 +1886,10 @@ class TelegramManager:
                             alert_id = parts[1]
                             result = parts[2].lower()
                             if result in ("win", "loss"):
-                                outcome = 1 if result == "win" else 0
                                 fb_type = "good" if result == "win" else "bad"
-
-                                # Update signal_history feedback
-                                await db_execute("UPDATE signal_history SET feedback = ? WHERE alert_id = ?", (fb_type, alert_id))
-
-                                # Update trade_features outcome
-                                await db_execute(
-                                    "UPDATE trade_features SET outcome = ? WHERE id = (SELECT id FROM signal_history WHERE alert_id = ?)",
-                                    (outcome, alert_id)
-                                )
+                                if not await record_feedback(alert_id, fb_type):
+                                    await self.send("No matching training row | نمونهٔ آموزشی مرتبط پیدا نشد", chat_id=cid)
+                                    continue
 
                                 # Update stats
                                 await db_execute("UPDATE bot_stats SET value = value + 1 WHERE key = 'feedback_{}'".format(fb_type))
@@ -1851,7 +1898,7 @@ class TelegramManager:
                                     "✅ *Result recorded | نتیجه ثبت شد*\n\n"
                                     "Alert ID: `{}`\n"
                                     "Result: `{}`\n\n"
-                                    "AI will learn from this feedback. | AI از این بازخورد یاد می‌گیره.".format(alert_id, result.upper()),
+                                    "Training sample recorded. | نمونهٔ آموزشی ثبت شد.".format(alert_id, result.upper()),
                                     chat_id=cid
                                 )
 
@@ -1898,13 +1945,9 @@ class TelegramManager:
                         if len(parts) == 2:
                             fb_type, alert_id = parts[0], parts[1]
                             if fb_type in ("good", "bad"):
-                                outcome = 1 if fb_type == "good" else 0
-
-                                await db_execute("UPDATE signal_history SET feedback = ? WHERE alert_id = ?", (fb_type, alert_id))
-                                await db_execute(
-                                    "UPDATE trade_features SET outcome = ? WHERE id = (SELECT id FROM signal_history WHERE alert_id = ?)",
-                                    (outcome, alert_id)
-                                )
+                                if not await record_feedback(alert_id, fb_type):
+                                    await self.bot.answer_callback_query(cq.id, text="نمونهٔ آموزشی مرتبط پیدا نشد")
+                                    continue
                                 await db_execute("UPDATE bot_stats SET value = value + 1 WHERE key = 'feedback_{}'".format(fb_type))
                                 await self.notify_feedback(alert_id, fb_type)
 
@@ -2056,17 +2099,15 @@ class SignalBot:
                         outcome = 1 if float(after[-1][4]) < entry else 0
                         fb = "good" if outcome else "bad"
                 if outcome is not None:
-                    await db_execute("UPDATE signal_history SET feedback = ? WHERE alert_id = ?", (fb, alert_id))
-                    await db_execute(
-                        "UPDATE trade_features SET outcome = ? WHERE id = (SELECT id FROM signal_history WHERE alert_id = ?)",
-                        (outcome, alert_id))
+                    if not await record_feedback(alert_id, fb, automatic=True):
+                        continue
                     labeled += 1
                     LOGGER.info("Auto-learn labeled {} {} -> {} (outcome {})".format(symbol, direction, fb, outcome))
             except Exception as e:
                 LOGGER.error("Auto learn row error: " + str(e))
         if labeled > 0:
-            await self.ai.retrain()
-            LOGGER.info("AI retrained from {} auto-learned results 🧠".format(labeled))
+            if await self.ai.retrain():
+                LOGGER.info("AI retrained after %d automatic labels", labeled)
 
     async def paxg_volume(self, session):
         try:
@@ -2497,15 +2538,13 @@ class SignalBot:
 
         alert_id = "{}_{}_{}".format(symbol, interval, int(time.time()))
 
-        # Save features first to get feature_id
+        # Use the same stable key in both tables.
         cols = "symbol, rsi, spread_pct, vol_ratio, lower_wick_ratio, upper_wick_ratio, trend_code, adx, plus_di, minus_di, price_to_sma7_ratio, atr_pct, orderbook_imbalance"
         vals = (symbol, features["rsi"], features["spread_pct"], features["vol_ratio"], features["lower_wick_ratio"],
                 features["upper_wick_ratio"], features["trend_code"], features["adx"], features["plus_di"],
                 features["minus_di"], features["price_to_sma7_ratio"], features["atr_pct"], features["orderbook_imbalance"])
-        await db_execute("INSERT INTO trade_features ({}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)".format(cols), vals)
-        feat_id = (await db_execute("SELECT last_insert_rowid()"))[0][0]
+        await db_execute("INSERT INTO trade_features (alert_id,{}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)".format(cols), (alert_id,) + vals)
 
-        # Save signal history with feature_id reference
         await db_execute(
             "INSERT INTO signal_history (alert_id, symbol, interval, direction, strategy, entry_price, stop_loss, tp1, tp2, tp3, sl_percent, rsi, adx, trend, ai_prob, ai_confidence, ob_imbalance, ob_slippage, ob_stop_hunt, ob_iceberg_bids, ob_iceberg_asks, ob_quality_score, ob_rejection_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (alert_id, symbol, interval, signal["direction"], signal["strategy"], signal["entry_price"], signal["stop_loss"], signal["tp1"], signal["tp2"], signal["tp3"], signal["sl_percent"], signal["rsi"], signal["adx"], signal["trend"], prob, conf_label, ob["imbalance"], ob["slippage"], ob["stop_hunt_risk"], ob["iceberg_bids"], ob["iceberg_asks"], ob_quality_score, ob_quality_reason)
@@ -2549,10 +2588,10 @@ class SignalBot:
         LOGGER.info("Book signal delivered: %s", key)
         # Keep history and feature rows paired. Unmeasured OB/AI fields stay NULL.
         await db_execute(
-            "INSERT INTO trade_features (symbol,rsi,spread_pct,vol_ratio,lower_wick_ratio,"
+            "INSERT INTO trade_features (alert_id,symbol,rsi,spread_pct,vol_ratio,lower_wick_ratio,"
             "upper_wick_ratio,trend_code,adx,plus_di,minus_di,price_to_sma7_ratio,atr_pct) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (symbol, sig["rsi"], None, sig["vol_ratio"], sig["lower_wick_ratio"],
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (key, symbol, sig["rsi"], None, sig["vol_ratio"], sig["lower_wick_ratio"],
              sig["upper_wick_ratio"], sig["trend_code"], sig["adx"], sig["plus_di"],
              sig["minus_di"], sig["price_to_sma7_ratio"], sig["atr_pct"]))
         await db_execute(
