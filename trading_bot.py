@@ -44,7 +44,7 @@ LOGGER = logging.getLogger("SignalBot")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # avoid Telegram token URLs in info logs
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip().strip("\"'").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 COINMARKETCAP_API_KEY = os.getenv("COINMARKETCAP_API_KEY", "")
 PORT = int(os.getenv("PORT", 8080))
@@ -1617,6 +1617,7 @@ class TelegramManager:
     def __init__(self, token, chat_id, chart_analyzer=None, ai_engine=None, allowed_users=None):
         self.bot = Bot(token=token)
         self.chat_id = int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
+        self.destination_retry = 0
         self.sent_alerts = {}
         self.chart_analyzer = chart_analyzer
         self.ai_engine = ai_engine
@@ -1629,11 +1630,18 @@ class TelegramManager:
 
     async def send(self, text, reply_markup=None, chat_id=None, retries=3):
         target = chat_id if chat_id is not None else self.chat_id
+        if chat_id is None and time.monotonic() < self.destination_retry:
+            return None
         for i in range(retries):
             try:
                 m = await self.bot.send_message(chat_id=target, text=text, parse_mode=ParseMode.MARKDOWN, reply_markup=reply_markup)
                 return m
             except Exception as e:
+                if "chat not found" in str(e).lower():
+                    if chat_id is None:
+                        self.destination_retry = time.monotonic() + 60
+                    LOGGER.error("Telegram chat not found. Check destination with /chatid.")
+                    return None
                 if i == retries - 1:
                     LOGGER.error("TG error: " + str(e))
                     return None
@@ -1777,6 +1785,15 @@ class TelegramManager:
                         cmd = u.message.text.strip().split("@")[0].lower()
                         parts = cmd.split()
 
+                        if not parts:
+                            continue
+                        if parts[0] in ("/chatid", "/start"):
+                            same = str(cid) == str(self.chat_id)
+                            status = "شناسه با مقصد ربات یکسان است." if same else "شناسه با مقدار تنظیم‌شده فرق دارد."
+                            if same:
+                                self.destination_retry = 0
+                            await self.send(f"شناسه این چت: `{cid}`\\n{status}".replace("\\n", "\n"), chat_id=cid)
+                            continue
                         if parts[0] == "/stats":
                             rows = await db_execute("SELECT key, value FROM bot_stats")
                             stats = {r[0]: r[1] for r in rows}
@@ -1953,6 +1970,11 @@ class SignalBot:
         await init_database()
         LOGGER.info("Trendline standalone mode: %s", tl.enabled("BOOK_ONLY", "1") and tl.enabled("ENABLED", "1"))
         asyncio.create_task(self.tg.command_listener())
+        try:
+            await asyncio.wait_for(self.tg.bot.get_chat(chat_id=self.tg.chat_id), timeout=8)
+            LOGGER.info("Telegram destination resolved")
+        except Exception as exc:
+            LOGGER.warning("Telegram destination lookup failed: %s", type(exc).__name__)
         # 🧠 اگر مدل AI پاک شده (deploy جدید) ولی تاریخچه فیدبک در دیتابیس هست، دوباره آموزش بده
         if not self.ai.is_trained:
             try:
