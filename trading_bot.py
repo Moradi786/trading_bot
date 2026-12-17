@@ -1454,7 +1454,7 @@ import trendline_book as tl
 
 
 def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h1_trend="NEUTRAL",
-                   h1_ob=None, h1_fvg=None, h1_liq=None, max_sl=2.0, paper=None):
+                   h1_ob=None, h1_fvg=None, h1_liq=None, max_sl=2.0, paper=None, book_mode=None):
     """15m entry engine. 4H is directional bias, 1H is structure, 15m is execution."""
     if not klines or len(klines) < 80:
         return None
@@ -1538,24 +1538,26 @@ def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h
 
     # ---------- Direction must respect 4H bias; 1H structure is also required ----------
     # TL_STRICT_FILTERS=1 restores all five optional checks for strategy 4.
-    loose_tl = not tl.enabled("STRICT_FILTERS")
+    loose_tl = book_mode == "only" or not tl.enabled("STRICT_FILTERS")
     candidates=[]
     for direction in ("LONG","SHORT"):
         if direction == "LONG":
             active=[(s1_long,S1_SCORE,"RSI+DMI Breakout"),(s2_long,S2_SCORE,"Candle Setup"),(s3_long,S3_SCORE,"HH/LL Breakout")]
-            if h4_trend != "BULLISH" or h1_trend != "BULLISH":
+            if book_mode != "only" and (h4_trend != "BULLISH" or h1_trend != "BULLISH"):
                 continue
         else:
             active=[(s1_short,S1_SCORE,"RSI+DMI Breakout"),(s2_short,S2_SCORE,"Candle Setup"),(s3_short,S3_SCORE,"HH/LL Breakout")]
-            if h4_trend != "BEARISH" or h1_trend != "BEARISH":
+            if book_mode != "only" and (h4_trend != "BEARISH" or h1_trend != "BEARISH"):
                 continue
         if body == 0:
             active = []
         side = 1 if direction == "LONG" else -1
         book = None
-        if paper is None or paper.permits(symbol, direction, cc):
+        if book_mode != "skip" and (book_mode == "only" or paper is None or paper.permits(symbol, direction, cc)):
             book = tl.detect(O,H,L,C,ph,pl,atr,side,htf_r if side==1 else htf_s,
                              float("inf") if loose_tl else max_sl)
+        if book_mode == "only" and not book:
+            continue
         if book:
             # A relaxed alert belongs solely to TL even when another pattern overlaps.
             if loose_tl:
@@ -1934,6 +1936,7 @@ class TelegramManager:
 class SignalBot:
     def __init__(self):
         self.paper = tl.Paper()
+        self.book_sent = {}
         self.ai = AIEngine()
         self.chart_analyzer = ChartImageAnalyzer(GEMINI_API_KEY)
         self.tg = TelegramManager(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, self.chart_analyzer, self.ai, ALLOWED_USER_IDS)
@@ -1948,6 +1951,7 @@ class SignalBot:
 
     async def start(self):
         await init_database()
+        LOGGER.info("Trendline standalone mode: %s", tl.enabled("BOOK_ONLY", "1") and tl.enabled("ENABLED", "1"))
         asyncio.create_task(self.tg.command_listener())
         # 🧠 اگر مدل AI پاک شده (deploy جدید) ولی تاریخچه فیدبک در دیتابیس هست، دوباره آموزش بده
         if not self.ai.is_trained:
@@ -2212,7 +2216,7 @@ class SignalBot:
         # Persistent dedup via DB - survives restarts and duplicate deploys
         try:
             _dd = await db_execute(
-                "SELECT (julianday('now') - julianday(timestamp)) * 1440.0 FROM signal_history WHERE symbol = ? AND direction = ? ORDER BY id DESC LIMIT 1",
+                "SELECT (julianday('now') - julianday(timestamp)) * 1440.0 FROM signal_history WHERE symbol = ? AND direction = ? AND instr(alert_id, '_TL_')=0 ORDER BY id DESC LIMIT 1",
                 (symbol, signal["direction"]))
             if _dd and _dd[0][0] is not None and _dd[0][0] < SIGNAL_COOLDOWN_MINUTES:
                 LOGGER.info("Skipping {} {}: DB signal sent {:.0f}min ago (cooldown {}min)".format(
@@ -2501,6 +2505,42 @@ class SignalBot:
         delivered = await self.tg.notify_signal(signal, symbol, interval, prob, conf_label, ob, self.btc_trend, alert_id, gemini_result, ob_conf, ob_quality_reason)
         return delivered is not None  # ✅ سیگنال با موفقیت ارسال شد — برای جلوگیری از تکراری بین تایم‌فریم‌ها
 
+    async def send_book(self, symbol, sig, ts):
+        """One notification per setup candle and direction. No AI or depth verdict."""
+        key = f"{symbol}_TL_{ts}_{sig['direction']}"
+        if self.book_sent.get(symbol) == key:
+            return
+        if await db_execute("SELECT 1 FROM signal_history WHERE alert_id=?", (key,)):
+            self.book_sent[symbol] = key
+            return
+        text = (f"📐 *Trendline Book* | 15m\n`{symbol}` {sig['direction']}\n"
+                f"{sig['strategy']}\nEntry {sig['entry_price']:.9g}" + tl.summary(sig))
+        keys = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Good", callback_data="good|" + key),
+            InlineKeyboardButton("❌ Bad", callback_data="bad|" + key)
+        ]])
+        delivered = await self.tg.send(text, reply_markup=keys)
+        if delivered is None:
+            return
+        self.book_sent[symbol] = key
+        self.paper.record(symbol, sig, ts)
+        LOGGER.info("Book signal delivered: %s", key)
+        # Keep history and feature rows paired. Unmeasured OB/AI fields stay NULL.
+        await db_execute(
+            "INSERT INTO trade_features (symbol,rsi,spread_pct,vol_ratio,lower_wick_ratio,"
+            "upper_wick_ratio,trend_code,adx,plus_di,minus_di,price_to_sma7_ratio,atr_pct) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (symbol, sig["rsi"], None, sig["vol_ratio"], sig["lower_wick_ratio"],
+             sig["upper_wick_ratio"], sig["trend_code"], sig["adx"], sig["plus_di"],
+             sig["minus_di"], sig["price_to_sma7_ratio"], sig["atr_pct"]))
+        await db_execute(
+            "INSERT INTO signal_history (alert_id,symbol,interval,direction,strategy,entry_price,"
+            "stop_loss,tp1,tp2,tp3,sl_percent,rsi,adx,trend) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (key, symbol, "15m", sig["direction"], sig["strategy"], sig["entry_price"],
+             sig["stop_loss"], sig["tp1"], sig["tp2"], sig["tp3"], sig["sl_percent"],
+             sig["rsi"], sig["adx"], sig["trend"]))
+        await db_execute("UPDATE bot_stats SET value=value+1 WHERE key='total_signals'")
+
     async def scanner_loop(self):
         async with aiohttp.ClientSession() as session:
             await self.update_btc(session)
@@ -2522,7 +2562,9 @@ class SignalBot:
                         await self.update_btc(session)
                         btc_counter = 0
 
-                    if time.time() < self.btc_pause_until:
+                    book_only = tl.enabled("BOOK_ONLY", "1") and tl.enabled("ENABLED", "1")
+                    btc_paused = time.time() < self.btc_pause_until
+                    if btc_paused and not book_only:
                         await asyncio.sleep(5)
                         continue
 
@@ -2557,6 +2599,19 @@ class SignalBot:
                         if symbol not in _fast_set and not _slow_cycle:
                             continue
                         
+                        klines = None
+                        if book_only:
+                            klines = await fetch_klines(session, symbol, "15m")
+                            if not klines:
+                                continue
+                            for note in self.paper.update(symbol, klines[:-1]):
+                                await self.tg.send("📝 Paper | " + note)
+                            setup = analyze_signal(klines, symbol, "15m", [], [], book_mode="only")
+                            if setup:
+                                await self.send_book(symbol, setup, int(klines[-2][0]))
+                            if btc_paused:
+                                continue
+
                         vol = self.symbol_cache.get("volumes", {}).get(symbol, 0)
                         if vol <= 0:
                             LOGGER.debug("Skipping {}: no volume data".format(symbol))
@@ -2574,11 +2629,13 @@ class SignalBot:
                             continue
                         k4h_data = await fetch_klines(session, symbol, "4h")
                         k1h_data = await fetch_klines(session, symbol, "1h")
-                        klines = await fetch_klines(session, symbol, "15m")
+                        if klines is None:
+                            klines = await fetch_klines(session, symbol, "15m")
                         if not k4h_data or not k1h_data or not klines:
                             continue
-                        for note in self.paper.update(symbol, klines[:-1]):
-                            await self.tg.send("📝 Paper | " + note)
+                        if not book_only:
+                            for note in self.paper.update(symbol, klines[:-1]):
+                                await self.tg.send("📝 Paper | " + note)
                         h4_trend, h4_levels, h4_ob = analyze_4h_direction(k4h_data)
                         h1_trend, h1_breaks, h1_fvg, h1_liq, h1_ob = analyze_1h_structure(k1h_data)
                         # Support/resistance for the 15m candle uses 4H + 1H structure.
@@ -2587,7 +2644,8 @@ class SignalBot:
                         sr_support = htf_s + [x[1] for x in h1_pl[-5:]]
                         sr_resistance = htf_r + [x[1] for x in h1_ph[-5:]]
                         sig = analyze_signal(klines, symbol, "15m", sr_support, sr_resistance,
-                                             h4_trend, h1_trend, h1_ob, h1_fvg, h1_liq, MAX_SL_PERCENT, self.paper)
+                                             h4_trend, h1_trend, h1_ob, h1_fvg, h1_liq, MAX_SL_PERCENT, self.paper,
+                                             book_mode="skip" if book_only else None)
                         if not sig:
                             continue
 
@@ -2608,7 +2666,7 @@ class SignalBot:
                             continue
                         if DUPLICATE_CANDLE_LOCK:
                             _recent = await db_execute(
-                                "SELECT 1 FROM signal_history WHERE symbol=? AND direction=? AND interval='15m' AND timestamp >= datetime('now','-15 minutes') LIMIT 1",
+                                "SELECT 1 FROM signal_history WHERE symbol=? AND direction=? AND interval='15m' AND instr(alert_id, '_TL_')=0 AND timestamp >= datetime('now','-15 minutes') LIMIT 1",
                                 (symbol, sig['direction']))
                             if _recent:
                                 continue
