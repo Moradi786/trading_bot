@@ -86,8 +86,8 @@ ALLOWED_USER_IDS = [int(x.strip()) for x in ALLOWED_USER_IDS_STR.split(",") if x
 CHECK_INTERVAL_SECONDS = max(5, int(os.getenv("CHECK_INTERVAL_SECONDS", "5")))
 
 DB_NAME = "signal_bot.db"
-MODEL_PATH = "ai_model.joblib"
-SCALER_PATH = "ai_scaler.joblib"
+MODEL_PATH = "ai_model_new_signals_v1.joblib"
+SCALER_PATH = "ai_scaler_new_signals_v1.joblib"
 
 # ============ ☁️ TURSO CLOUD DATABASE | دیتابیس ابری (دائمی - پاک نمی‌شود) ============
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
@@ -350,7 +350,7 @@ async def record_feedback(alert_id, feedback, *, automatic=False):
     await db_execute(sql, (feedback, alert_id))
     rows = await db_execute("""
         SELECT h.feedback, f.outcome FROM signal_history h
-        LEFT JOIN trade_features f ON f.alert_id=h.alert_id
+        LEFT JOIN trade_features f ON f.alert_id=h.alert_id AND f.training_v1=1
         WHERE h.alert_id=?""", (alert_id,))
     if not rows or rows[0][0] != feedback:
         return False
@@ -395,7 +395,7 @@ async def init_database():
             "lower_wick_ratio REAL", "upper_wick_ratio REAL", "trend_code INTEGER",
             "adx REAL", "plus_di REAL", "minus_di REAL",
             "price_to_sma7_ratio REAL", "atr_pct REAL", "orderbook_imbalance REAL",
-            "outcome INTEGER DEFAULT NULL", "alert_id TEXT",
+            "outcome INTEGER DEFAULT NULL", "alert_id TEXT", "training_v1 INTEGER NOT NULL DEFAULT 0",
         ],
         "signal_history": [
             "interval TEXT", "direction TEXT", "strategy TEXT",
@@ -429,33 +429,11 @@ async def init_database():
             UPDATE trade_features SET outcome = CASE NEW.feedback WHEN 'good' THEN 1 ELSE 0 END
             WHERE alert_id = NEW.alert_id;
         END""")
-    # Legacy rows have independent sequences. Require an exact one-to-one
-    # fingerprint in both tables. Never guess based on insertion order.
-    await db_execute("""
-        WITH unique_features AS (
-            SELECT min(id) AS fid, symbol, rsi, adx FROM trade_features
-            WHERE rsi > 0 AND adx > 0
-            GROUP BY symbol,rsi,adx HAVING count(*)=1
-        ), unique_history AS (
-            SELECT min(alert_id) AS aid, symbol, rsi, adx FROM signal_history
-            GROUP BY symbol,rsi,adx HAVING count(*)=1
-        ), pairs AS (
-            SELECT fid, aid FROM unique_features JOIN unique_history USING(symbol,rsi,adx)
-            WHERE aid IS NOT NULL AND NOT EXISTS
-                (SELECT 1 FROM trade_features WHERE alert_id=aid)
-        )
-        UPDATE trade_features SET alert_id=(SELECT aid FROM pairs WHERE fid=trade_features.id)
-        WHERE alert_id IS NULL AND id IN (SELECT fid FROM pairs)""")
-    await db_execute("""
-        UPDATE trade_features SET outcome=(
-            SELECT CASE feedback WHEN 'good' THEN 1 WHEN 'bad' THEN 0 END
-            FROM signal_history WHERE signal_history.alert_id=trade_features.alert_id)
-        WHERE alert_id IS NOT NULL""")
+    # Explicit opt-in at insertion only. Never promote historical rows on restart.
     counts = await db_execute("""
-        SELECT count(*), count(f.outcome) FROM signal_history h
-        LEFT JOIN trade_features f ON h.alert_id=f.alert_id
-        WHERE h.feedback IN ('good','bad')""")
-    LOGGER.info("Training links: %d labeled, %d unmatched", counts[0][1], counts[0][0]-counts[0][1])
+        SELECT count(*), count(f.outcome) FROM trade_features f
+        JOIN signal_history h ON h.alert_id=f.alert_id WHERE f.training_v1=1""")
+    LOGGER.info("New signals only: %d recorded, %d labeled", *counts[0])
     for k in ["total_signals","feedback_good","feedback_bad","ob_rejected","spread_rejected",
               "ob_quality_rejected","ob_depth_rejected","ob_stop_hunt_rejected","ob_slippage_rejected","volume_rejected"]:
         await db_execute("INSERT OR IGNORE INTO bot_stats (key, value) VALUES (?, 0)", (k,))
@@ -1334,7 +1312,7 @@ class AIEngine:
             return False
         self._training = True
         try:
-            df = await db_fetch_df("SELECT * FROM trade_features WHERE alert_id IS NOT NULL AND outcome IS NOT NULL ORDER BY id ASC")
+            df = await db_fetch_df("SELECT * FROM trade_features WHERE training_v1=1 AND alert_id IS NOT NULL AND outcome IS NOT NULL ORDER BY id ASC")
             if len(df) < self.min_samples or len(df["outcome"].unique()) < 2:
                 LOGGER.info("Not enough data for training ({}, need at least {}).".format(len(df), self.min_samples))
                 return False
@@ -2049,7 +2027,7 @@ class SignalBot:
         try:
             rows = await db_execute(
                 "SELECT alert_id, symbol, interval, direction, entry_price, stop_loss, tp1, timestamp "
-                "FROM signal_history WHERE feedback IS NULL"
+                "FROM signal_history WHERE feedback IS NULL AND alert_id IN (SELECT alert_id FROM trade_features WHERE training_v1=1)"
             )
         except Exception as e:
             LOGGER.error("Auto learn query error: " + str(e))
@@ -2543,7 +2521,7 @@ class SignalBot:
         vals = (symbol, features["rsi"], features["spread_pct"], features["vol_ratio"], features["lower_wick_ratio"],
                 features["upper_wick_ratio"], features["trend_code"], features["adx"], features["plus_di"],
                 features["minus_di"], features["price_to_sma7_ratio"], features["atr_pct"], features["orderbook_imbalance"])
-        await db_execute("INSERT INTO trade_features (alert_id,{}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)".format(cols), (alert_id,) + vals)
+        await db_execute("INSERT INTO trade_features (training_v1,alert_id,{}) VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)".format(cols), (alert_id,) + vals)
 
         await db_execute(
             "INSERT INTO signal_history (alert_id, symbol, interval, direction, strategy, entry_price, stop_loss, tp1, tp2, tp3, sl_percent, rsi, adx, trend, ai_prob, ai_confidence, ob_imbalance, ob_slippage, ob_stop_hunt, ob_iceberg_bids, ob_iceberg_asks, ob_quality_score, ob_rejection_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -2588,9 +2566,9 @@ class SignalBot:
         LOGGER.info("Book signal delivered: %s", key)
         # Keep history and feature rows paired. Unmeasured OB/AI fields stay NULL.
         await db_execute(
-            "INSERT INTO trade_features (alert_id,symbol,rsi,spread_pct,vol_ratio,lower_wick_ratio,"
+            "INSERT INTO trade_features (training_v1,alert_id,symbol,rsi,spread_pct,vol_ratio,lower_wick_ratio,"
             "upper_wick_ratio,trend_code,adx,plus_di,minus_di,price_to_sma7_ratio,atr_pct) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (key, symbol, sig["rsi"], None, sig["vol_ratio"], sig["lower_wick_ratio"],
              sig["upper_wick_ratio"], sig["trend_code"], sig["adx"], sig["plus_di"],
              sig["minus_di"], sig["price_to_sma7_ratio"], sig["atr_pct"]))
