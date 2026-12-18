@@ -1404,7 +1404,23 @@ class AIEngine:
         self.min_class_samples = int(os.getenv("AI_MIN_CLASS_SAMPLES", "20"))
         self._training = False
         self.last_validation_accuracy = None
+        self.last_test = None
+        self.active_test = None
         self.load()
+
+    def validation_stats(self):
+        lines = ["🧠 *XGBoost* | " + ("فعال" if self.is_trained else "غیرفعال")]
+        def score(result):
+            correct, total = result
+            return f"`{correct / total:.1%}` ({correct} از {total})"
+        if self.is_trained:
+            lines.append("دقت اعتبارسنجی مدل فعال | " + (score(self.active_test) if self.active_test else "ثبت نشده"))
+        if self.last_test:
+            passed = self.last_test[0] * 2 >= self.last_test[1]
+            lines.append("آخرین آزمون زمانی | " + score(self.last_test) + (" ✅" if passed else " ❌"))
+        else:
+            lines.append("آزمون جدید هنوز انجام نشده")
+        return "\n".join(lines)
 
     def save(self):
         try:
@@ -1420,6 +1436,13 @@ class AIEngine:
                 self.model = joblib.load(MODEL_PATH)
                 self.scaler = joblib.load(SCALER_PATH)
                 self.is_trained = True
+                try:
+                    value = self.model.get_booster().attr("validation_counts")
+                    correct, total = json.loads(value)
+                    if 0 <= correct <= total and total > 0:
+                        self.active_test = (correct, total)
+                except (TypeError, ValueError, AttributeError):
+                    pass
                 LOGGER.info("AI model loaded.")
             except Exception as e:
                 LOGGER.error("Load error: " + str(e))
@@ -1487,7 +1510,9 @@ class AIEngine:
                     eval_metric="logloss", random_state=42
                 )
                 candidate.fit(Xs_train, y_train)
-                val_acc = float((candidate.predict(Xs_test) == y_test).mean())
+                correct = int((candidate.predict(Xs_test) == y_test).sum())
+                self.last_test = (correct, len(y_test))
+                val_acc = correct / len(y_test)
                 self.last_validation_accuracy = val_acc
                 # Do not activate a model that is worse than random on its temporal holdout.
                 if val_acc < 0.50:
@@ -1495,10 +1520,12 @@ class AIEngine:
                     return False
 
                 # Final fit uses all history only after temporal validation succeeds.
+                Xs_all = scaler.fit_transform(X)
+                candidate.fit(Xs_all, y)
+                candidate.get_booster().set_attr(validation_counts=json.dumps(self.last_test))
                 self.model = candidate
                 self.scaler = scaler
-                Xs_all = self.scaler.fit_transform(X)
-                self.model.fit(Xs_all, y)
+                self.active_test = self.last_test
                 self.is_trained = True
                 self.save()
                 LOGGER.info("AI validation {:.1%}; model trained on {} trades.".format(val_acc, len(X)))
@@ -1988,7 +2015,7 @@ class TelegramManager:
                                 "🔢 *Total Signals | کل سیگنال‌ها:* `{}`\n"
                                 "👍 *Good Feedback | بازخورد خوب:* `{}`\n"
                                 "👎 *Bad Feedback | بازخورد بد:* `{}`\n"
-                                "🎯 *Accuracy | دقت:* `{}%`\n\n"
+                                "🎯 *بازخورد مثبت:* `{}`\n\n{}\n\n"
                                 "🚫 *OB Rejected | رد OB:* `{}`\n"
                                 "🚫 *Spread Rejected | رد اسپرد:* `{}`\n"
                                 "🚫 *OB Quality Rejected | رد کیفیت:* `{}`\n"
@@ -1999,7 +2026,8 @@ class TelegramManager:
                                 str(total),
                                 str(good),
                                 str(bad),
-                                str(accuracy),
+                                f"{accuracy:.1f}%" if total_fb else "بدون بازخورد",
+                                self.ai_engine.validation_stats(),
                                 str(stats.get('ob_rejected', 0)),
                                 str(stats.get('spread_rejected', 0)),
                                 str(stats.get('ob_quality_rejected', 0)),
