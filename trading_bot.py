@@ -488,6 +488,100 @@ EXCHANGES = [
 ]
 
 # Klines exchanges (skip ones without URL)
+gate_limiter = RateLimiter(rate=2)
+# Shared with order book requests on Bitget.
+bitget_limiter.spacing = 0.5
+_reserve_feeds = (
+    {"name": "Bitget", "weight": 6, "limiter": bitget_limiter,
+     "url": "https://api.bitget.com/api/v2/mix/market/candles?productType=USDT-FUTURES&symbol={symbol}&granularity={interval}&limit=200",
+     "tickers": "https://api.bitget.com/api/v2/mix/market/tickers?productType=USDT-FUTURES",
+     "interval_map": {"15m": "15m", "1h": "1H", "4h": "4H", "1d": "1Dutc"}},
+    {"name": "Gate", "weight": 5, "limiter": gate_limiter,
+     "url": "https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract={symbol}&interval={interval}&limit=200",
+     "tickers": "https://api.gateio.ws/api/v4/futures/usdt/tickers",
+     "interval_map": {}},
+)
+EXCHANGES.extend(_reserve_feeds)
+_reserve_ready = set()
+
+
+def _reserve_rows(name, data):
+    if name == "Bitget":
+        return data.get("data") or [] if data.get("code") == "00000" else []
+    return data if isinstance(data, list) else []
+
+
+def _reserve_candles(name, data, interval):
+    import math
+    rows = []
+    for item in _reserve_rows(name, data):
+        if name == "Gate":
+            ts = int(item["t"]) * 1000
+            values = [float(item[k]) for k in ("o", "h", "l", "c", "v")]
+        else:
+            ts = int(item[0])
+            values = list(map(float, item[1:6]))
+        o, h, low, c, volume = values
+        if not all(map(math.isfinite, values)) or volume < 0 or not (0 < low <= min(o,c) <= max(o,c) <= h):
+            return []
+        rows.append([ts, *values])
+    rows.sort()
+    step = {"15m":900, "1h":3600, "4h":14400, "1d":86400}[interval] * 1000
+    if not rows or rows[-1][0] != int(time.time()*1000) // step * step:
+        return []
+    if any(b[0]-a[0] != step for a,b in zip(rows, rows[1:])):
+        return []
+    return rows[-200:]
+
+
+def _reserve_volumes(name, data):
+    import math
+    volumes = {}
+    btc = 0
+    for item in _reserve_rows(name, data):
+        try:
+            if name == "Gate":
+                contract = item["contract"]
+                if not contract.endswith("_USDT"):
+                    continue
+                symbol = contract[:-5] + "USDT"
+                quote, price = float(item["volume_24h_quote"]), float(item["last"])
+            else:
+                symbol = item["symbol"]
+                quote, price = float(item["usdtVolume"]), float(item["lastPr"])
+            if not symbol.endswith("USDT") or not symbol.isalnum():
+                continue
+            if not (0 < price < math.inf and 0 < quote < math.inf):
+                continue
+            if symbol == "BTCUSDT":
+                btc = price
+            volumes[symbol] = quote
+        except (ValueError, KeyError, TypeError):
+            continue
+    return {s:v for s,v in volumes.items() if btc and v >= btc * MIN_BTC_VOLUME}
+
+
+async def _reserve_tickers(session):
+    for ex in _reserve_feeds:
+        if not await ex["limiter"].acquire():
+            continue
+        try:
+            async with session.get(ex["tickers"], timeout=8) as r:
+                if r.status in (418, 429):
+                    await _exchange_pause(ex["limiter"], r)
+                elif r.status == 200:
+                    volumes = _reserve_volumes(ex["name"], await r.json())
+                    if volumes:
+                        LOGGER.info("Reserve ticker feed %s: %d symbols", ex["name"], len(volumes))
+                        return volumes
+                else:
+                    ex["limiter"].pause(60)
+        except Exception as exc:
+            ex["limiter"].pause(60)
+            LOGGER.warning("%s ticker unavailable: %s", ex["name"], type(exc).__name__)
+    return {}
+
+
 KLINES_EXCHANGES = [e for e in EXCHANGES if e.get("url")]
 
 # Spot exchanges for GOLD symbols (PAXGUSDT, XAUTUSDT)
@@ -591,6 +685,8 @@ def weekly_move_score(klines):
         return None
 
 def _market_symbol(ex, symbol):
+    if ex["name"] == "Gate" and symbol.endswith("USDT"):
+        return symbol[:-4] + "_USDT"
     if ex["name"] == "OKX" and symbol.endswith("USDT"):
         return symbol[:-4] + "-USDT"
     return symbol
@@ -606,6 +702,8 @@ async def fetch_klines(session, symbol, interval):
 
     for ex in sorted(exchanges_to_try, key=lambda x: ("Binance" in x["name"], -x["weight"])):
         try:
+            if "tickers" in ex and not symbol.endswith("USDT"):
+                continue
             if not await ex["limiter"].acquire():
                 continue
             mi = ex["interval_map"].get(interval, interval)
@@ -613,13 +711,27 @@ async def fetch_klines(session, symbol, interval):
             async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as r:
                 if r.status == 200:
                     data = await r.json()
-                    klines = ex["parser"](data)
+                    if "tickers" in ex:
+                        if isinstance(data, dict) and str(data.get("code")) == "429":
+                            ex["limiter"].pause(60)
+                            continue
+                        klines = _reserve_candles(ex["name"], data, interval)
+                    else:
+                        klines = ex["parser"](data)
                     if klines and len(klines) >= 50:
                         ok, _ = validate_klines(klines, symbol)
-                        if ok: return klines
+                        if ok:
+                            if "tickers" in ex and ex["name"] not in _reserve_ready:
+                                _reserve_ready.add(ex["name"])
+                                LOGGER.info("Validated reserve candles from %s", ex["name"])
+                            return klines
                 elif r.status in (418, 429):
                     await _exchange_pause(ex["limiter"], r)
+                elif "tickers" in ex and (r.status >= 500 or r.status in (403, 451)):
+                    ex["limiter"].pause(300)
         except Exception as exc:
+            if "tickers" in ex and isinstance(exc, (asyncio.TimeoutError, aiohttp.ClientError)):
+                ex["limiter"].pause(60)
             LOGGER.debug("Candle fetch failed %s %s", ex["name"], type(exc).__name__)
         await asyncio.sleep(0.05)
     return None
@@ -2026,6 +2138,7 @@ class SignalBot:
 
     async def start(self):
         await init_database()
+        LOGGER.info("Futures candle sources: %s", ", ".join(ex["name"] for ex in KLINES_EXCHANGES))
         saved = await db_execute("SELECT value FROM bot_stats WHERE key='binance_resume'")
         if saved:
             binance_limiter.pause(max(0, saved[0][0] - time.time()))
@@ -2265,6 +2378,9 @@ class SignalBot:
                 except Exception as e:
                     LOGGER.error("OKX symbol fallback error: " + str(e))
 
+            if not syms:
+                vols = await _reserve_tickers(session)
+                syms = list(vols)
             # Prefer an exchange quote. CMC is optional and only used as fallback.
             if "PAXGUSDT" not in syms:
                 volume = await self.paxg_volume(session)
