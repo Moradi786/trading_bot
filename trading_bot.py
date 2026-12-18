@@ -2007,6 +2007,7 @@ class TelegramManager:
                                 str(stats.get('ob_stop_hunt_rejected', 0)),
                                 str(stats.get('ob_slippage_rejected', 0))
                             )
+                            msg += "\n" + getattr(self, "cmc_status", "CoinMarketCap | در حال بررسی")
                             await self.send(msg, chat_id=cid)
 
                         elif parts[0] == "/result" and len(parts) >= 3:
@@ -2138,6 +2139,7 @@ class SignalBot:
 
     async def start(self):
         await init_database()
+        LOGGER.info("CMC listings: %s", "configured" if COINMARKETCAP_API_KEY.strip() else "missing API key")
         LOGGER.info("Futures candle sources: %s", ", ".join(ex["name"] for ex in KLINES_EXCHANGES))
         saved = await db_execute("SELECT value FROM bot_stats WHERE key='binance_resume'")
         if saved:
@@ -2245,6 +2247,62 @@ class SignalBot:
             if await self.ai.retrain():
                 LOGGER.info("AI retrained after %d automatic labels", labeled)
 
+    async def cmc_market(self, session):
+        now = time.monotonic()
+        if not COINMARKETCAP_API_KEY.strip() or getattr(self, "_cmc_auth_failed", False):
+            return {}
+        if now >= getattr(self, "_cmc_next", 0):
+            self._cmc_next = now + 3600
+            try:
+                async with session.get(
+                    "https://pro-api.coinmarketcap.com/v1/cryptocurrency/listings/latest",
+                    headers={"X-CMC_PRO_API_KEY": COINMARKETCAP_API_KEY.strip()},
+                    params={"limit": 300, "convert": "USD", "sort": "volume_24h", "sort_dir": "desc"},
+                    timeout=10, allow_redirects=False
+                ) as r:
+                    if r.status == 429:
+                        wait = r.headers.get("Retry-After", "")
+                        self._cmc_next = now + max(3600, int(wait) if wait.isdecimal() else 0)
+                        self._cmc_pause = self._cmc_next
+                    if r.status != 200:
+                        LOGGER.warning("CMC listings HTTP %s, keeping exchange feeds", r.status)
+                    else:
+                        prices, duplicates = {}, set()
+                        for row in (await r.json())["data"]:
+                            try:
+                                base = row["symbol"].upper()
+                                if not base.isascii() or not base.isalnum():
+                                    continue
+                                sym = base + "USDT"
+                                if sym in prices:
+                                    duplicates.add(sym)
+                                quote = row["quote"]["USD"]
+                                price, volume = float(quote["price"]), float(quote["volume_24h"])
+                                if 0 < price < float("inf") and 0 < volume < float("inf"):
+                                    prices[sym] = (price, volume)
+                            except (KeyError, ValueError, TypeError, AttributeError):
+                                continue
+                        for sym in duplicates:
+                            prices.pop(sym, None)
+                        if "BTCUSDT" in prices:
+                            self._cmc_cache = prices
+                            self._cmc_time = now
+                            LOGGER.info("CMC market data ready: %d symbols", len(prices))
+                        else:
+                            LOGGER.warning("CMC listing missing unique BTC price")
+            except Exception as exc:
+                LOGGER.warning("CMC listings unavailable: %s", type(exc).__name__)
+        if now - getattr(self, "_cmc_time", -10000) < 3900:
+            return self._cmc_cache
+        return {}
+
+    def cmc_backup(self, market, now):
+        if not market or now - getattr(self, "_verified_at", -100000) > 3600:
+            return {}
+        threshold = market["BTCUSDT"][0] * MIN_BTC_VOLUME
+        return {s: market[s][1] for s in self._verified_symbols
+                if s in market and market[s][1] >= threshold}
+
     async def paxg_volume(self, session):
         try:
             url = "https://api.bybit.com/v5/market/tickers"
@@ -2263,13 +2321,19 @@ class SignalBot:
                                 return volume
         except Exception as exc:
             LOGGER.warning("Bybit PAXG unavailable: %s", type(exc).__name__)
+        if time.monotonic() < getattr(self, "_cmc_pause", 0):
+            return 0
         if not COINMARKETCAP_API_KEY or getattr(self, "_cmc_auth_failed", False):
             return 0
         try:
             headers = {"X-CMC_PRO_API_KEY": COINMARKETCAP_API_KEY.strip()}
             async with session.get(COINMARKETCAP_URL, headers=headers,
                                    params={"symbol":"PAXG","convert":"USD"}, timeout=15) as r:
-                if r.status in (401,403):
+                if r.status == 429:
+                    wait = r.headers.get("Retry-After", "")
+                    self._cmc_pause = time.monotonic() + max(3600, int(wait) if wait.isdecimal() else 0)
+                    self._cmc_next = self._cmc_pause
+                elif r.status in (401,403):
                     self._cmc_auth_failed = True
                     LOGGER.warning("CMC authorization failed. Check COINMARKETCAP_API_KEY before restart.")
                 elif r.status == 200:
@@ -2381,6 +2445,20 @@ class SignalBot:
             if not syms:
                 vols = await _reserve_tickers(session)
                 syms = list(vols)
+            market = await self.cmc_market(session)
+            if syms:
+                self._verified_symbols = tuple(dict.fromkeys(syms))
+                self._verified_at = now
+            else:
+                vols = self.cmc_backup(market, now)
+                syms = list(vols)
+                if syms:
+                    LOGGER.info("CMC backup selected %d recent exchange symbols", len(syms))
+            if market:
+                count = len(set(syms).intersection(market))
+                self.tg.cmc_status = f"CoinMarketCap | {count} نماد مشترک | BTC ${market['BTCUSDT'][0]:,.0f}"
+            else:
+                self.tg.cmc_status = "CoinMarketCap | داده در دسترس نیست"
             # Prefer an exchange quote. CMC is optional and only used as fallback.
             if "PAXGUSDT" not in syms:
                 volume = await self.paxg_volume(session)
