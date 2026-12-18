@@ -86,8 +86,8 @@ ALLOWED_USER_IDS = [int(x.strip()) for x in ALLOWED_USER_IDS_STR.split(",") if x
 CHECK_INTERVAL_SECONDS = max(5, int(os.getenv("CHECK_INTERVAL_SECONDS", "5")))
 
 DB_NAME = "signal_bot.db"
-MODEL_PATH = "ai_model_new_signals_v1.joblib"
-SCALER_PATH = "ai_scaler_new_signals_v1.joblib"
+MODEL_PATH = "ai_model_context_v2.joblib"
+SCALER_PATH = "ai_scaler_context_v2.joblib"
 
 # ============ ☁️ TURSO CLOUD DATABASE | دیتابیس ابری (دائمی - پاک نمی‌شود) ============
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
@@ -344,7 +344,7 @@ async def db_fetch_df(query: str, params: tuple = ()) -> pd.DataFrame:
 
 async def record_feedback(alert_id, feedback, *, automatic=False):
     # The trigger updates the paired outcome in the same SQL statement.
-    sql = "UPDATE signal_history SET feedback=? WHERE alert_id=?"
+    sql = "UPDATE signal_history SET feedback=?,resolved_at=CURRENT_TIMESTAMP WHERE alert_id=?"
     if automatic:
         sql += " AND feedback IS NULL"
     await db_execute(sql, (feedback, alert_id))
@@ -391,6 +391,7 @@ async def init_database():
     # (مثلاً جدول trade_features قدیمی ستون adx را نداشت و سیگنال ذخیره نمی‌شد)
     _migrations = {
         "trade_features": [
+            "strategy_mask INTEGER", "btc4 TEXT", "tf1 TEXT", "tf4 TEXT",
             "rsi REAL", "spread_pct REAL", "vol_ratio REAL",
             "lower_wick_ratio REAL", "upper_wick_ratio REAL", "trend_code INTEGER",
             "adx REAL", "plus_di REAL", "minus_di REAL",
@@ -398,6 +399,7 @@ async def init_database():
             "outcome INTEGER DEFAULT NULL", "alert_id TEXT", "training_v1 INTEGER NOT NULL DEFAULT 0",
         ],
         "signal_history": [
+            "checked_ms INTEGER", "label_status TEXT", "resolved_at DATETIME",
             "interval TEXT", "direction TEXT", "strategy TEXT",
             "entry_price REAL", "stop_loss REAL", "tp1 REAL", "tp2 REAL", "tp3 REAL",
             "sl_percent REAL", "adx REAL", "ai_prob REAL", "ai_confidence TEXT",
@@ -479,7 +481,7 @@ EXCHANGES = [
      "parser": lambda d: d if isinstance(d, list) else None},
     {"name":"Bybit","weight":8,"limiter":bybit_limiter,
      "url": (BYBIT_KLINES_URL + "?category=linear&symbol={symbol}&interval={interval}&limit=200") if BYBIT_KLINES_URL else None,
-     "interval_map":{"15m":"15","1h":"60","4h":"240","1d":"D"},
+     "interval_map":{"1m":"1","15m":"15","1h":"60","4h":"240","1d":"D"},
      "parser": lambda d: _parse_bybit(d)},
     {"name":"OKX","weight":8,"limiter":okx_limiter,
      "url": (OKX_KLINES_URL + "?instId={symbol}-SWAP&bar={interval}&limit=200") if OKX_KLINES_URL else None,
@@ -526,7 +528,7 @@ def _reserve_candles(name, data, interval):
             return []
         rows.append([ts, *values])
     rows.sort()
-    step = {"15m":900, "1h":3600, "4h":14400, "1d":86400}[interval] * 1000
+    step = {"1m":60, "15m":900, "1h":3600, "4h":14400, "1d":86400}[interval] * 1000
     if not rows or rows[-1][0] != int(time.time()*1000) // step * step:
         return []
     if any(b[0]-a[0] != step for a,b in zip(rows, rows[1:])):
@@ -592,7 +594,7 @@ SPOT_EXCHANGES = [
      "parser": lambda d: d if isinstance(d, list) else None},
     {"name":"Bybit Spot","weight":8,"limiter":bybit_limiter,
      "url": (BYBIT_KLINES_URL + "?category=spot&symbol={symbol}&interval={interval}&limit=200") if BYBIT_KLINES_URL else None,
-     "interval_map":{"15m":"15","1h":"60","4h":"240","1d":"D"},
+     "interval_map":{"1m":"1","15m":"15","1h":"60","4h":"240","1d":"D"},
      "parser": lambda d: _parse_bybit(d)},
 ]
 SPOT_EXCHANGES = [e for e in SPOT_EXCHANGES if e.get("url")]
@@ -1386,6 +1388,54 @@ class ChartImageAnalyzer:
             LOGGER.error("Gemini analysis error: " + type(e).__name__ + ": " + str(e))
             return None
 
+STRATEGIES = ("RSI+DMI Breakout", "Candle Setup", "HH/LL Breakout", "Trendline")
+CONTEXT = ["s1","s2","s3","s4","btc4","tf1","tf4"]
+
+
+def strategy_mask(name, alert="", book=False):
+    parts = str(name).split(" + ")
+    mask = sum(1 << i for i, label in enumerate(STRATEGIES[:3]) if label in parts)
+    if book or "_TL_" in str(alert) or any("trendline" in p.lower() for p in parts):
+        mask |= 8
+    return mask
+
+
+def context_values(mask, btc, one, four):
+    codes = {"BULLISH":1, "BEARISH":-1, "NEUTRAL":0}
+    return [int(bool(mask & (1 << i))) for i in range(4)] + [codes.get(t, -2) for t in (btc, one, four)]
+
+
+def judge_minutes(rows, start, cursor, end, now_ms, side, entry, sl, tp):
+    """Advance through contiguous closed bars only. Never infer intrabar order."""
+    if side not in ("LONG", "SHORT") or not (0 < sl < entry < tp if side=="LONG" else 0 < tp < entry < sl):
+        return "invalid", cursor
+    minute = 60000
+    expected = cursor or start // minute * minute
+    if not rows:
+        return ("gap" if now_ms >= end else None), cursor
+    for bar in rows:
+        t = int(bar[0])
+        if t < expected:
+            continue
+        if t > expected:
+            return ("gap" if now_ms >= end or expected < now_ms - 200*minute else None), expected
+        if t + minute > now_ms:
+            break
+        hi, lo = float(bar[2]), float(bar[3])
+        if not (0 < lo <= hi < float("inf")):
+            return None, expected
+        win = hi >= tp if side=="LONG" else lo <= tp
+        loss = lo <= sl if side=="LONG" else hi >= sl
+        if win or loss:
+            if t < start or (win and loss):
+                return "ambiguous", expected
+            return ("good" if win else "bad"), expected
+        expected += minute
+        if expected >= end:
+            return "expired", expected
+    return None, expected
+
+
 class AIEngine:
     FEATURE_COLS = [
         "rsi","spread_pct","vol_ratio","lower_wick_ratio","upper_wick_ratio",
@@ -1404,6 +1454,8 @@ class AIEngine:
         self.min_class_samples = int(os.getenv("AI_MIN_CLASS_SAMPLES", "20"))
         self._training = False
         self.last_validation_accuracy = None
+        self.comparison = []
+        self.architecture = None
         self.last_test = None
         self.active_test = None
         self.load()
@@ -1417,9 +1469,12 @@ class AIEngine:
             lines.append("دقت اعتبارسنجی مدل فعال | " + (score(self.active_test) if self.active_test else "ثبت نشده"))
         if self.last_test:
             passed = self.last_test[0] * 2 >= self.last_test[1]
-            lines.append("آخرین آزمون زمانی | " + score(self.last_test) + (" ✅" if passed else " ❌"))
+            lines.append("آخرین آزمون زمانی مدل جدید | " + score(self.last_test) + (" ✅" if passed else " ❌"))
         else:
             lines.append("آزمون جدید هنوز انجام نشده")
+        if self.architecture:
+            lines.append("ورودی مدل فعال | " + self.architecture)
+        lines.extend(self.comparison)
         return "\n".join(lines)
 
     def save(self):
@@ -1443,6 +1498,7 @@ class AIEngine:
                         self.active_test = (correct, total)
                 except (TypeError, ValueError, AttributeError):
                     pass
+                self.architecture = "جدید" if self.scaler.n_features_in_ > len(self.FEATURE_COLS) else "قبلی"
                 LOGGER.info("AI model loaded.")
             except Exception as e:
                 LOGGER.error("Load error: " + str(e))
@@ -1452,9 +1508,11 @@ class AIEngine:
         if not self.is_trained:
             return 0.50
         def _pred():
-            df = pd.DataFrame([features])[self.FEATURE_COLS].replace([np.inf, -np.inf], np.nan).fillna(0.0)
-            Xs = self.scaler.transform(df)
-            return float(self.model.predict_proba(Xs)[0][1])
+            model, scaler = self.model, self.scaler
+            cols = list(scaler.feature_names_in_)
+            df = pd.DataFrame([features])[cols].replace([np.inf, -np.inf], np.nan).fillna(0.0)
+            Xs = scaler.transform(df)
+            return float(model.predict_proba(Xs)[0][1])
         return await asyncio.to_thread(_pred)
 
     def confidence_label(self, prob: float) -> str:
@@ -1468,7 +1526,9 @@ class AIEngine:
             return False
         self._training = True
         try:
-            df = await db_fetch_df("SELECT * FROM trade_features WHERE training_v1=1 AND alert_id IS NOT NULL AND outcome IS NOT NULL ORDER BY id ASC")
+            df = await db_fetch_df("""SELECT f.*, h.strategy AS strategy_name, h.resolved_at AS resolved_time,
+                h.timestamp AS signal_time FROM trade_features f JOIN signal_history h ON h.alert_id=f.alert_id
+                WHERE f.training_v1=1 AND f.outcome IN (0,1) ORDER BY h.timestamp,f.id""")
             if len(df) < self.min_samples or len(df["outcome"].unique()) < 2:
                 LOGGER.info("Not enough data for training ({}, need at least {}).".format(len(df), self.min_samples))
                 return False
@@ -1484,6 +1544,10 @@ class AIEngine:
                         local[c] = 0.0
                 X = local[self.FEATURE_COLS].astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
                 y = local["outcome"].astype(int)
+                meta = [context_values(int(r.strategy_mask) if pd.notna(r.strategy_mask) else
+                                       strategy_mask(r.strategy_name, r.alert_id), r.btc4, r.tf1, r.tf4)
+                        for r in local.itertuples()]
+                X[CONTEXT] = pd.DataFrame(meta, index=X.index, columns=CONTEXT)
 
                 # Time-ordered holdout: never shuffle future observations into the past.
                 split = max(int(len(X) * 0.8), 1)
@@ -1491,6 +1555,10 @@ class AIEngine:
                     return False
                 X_train, X_test = X.iloc[:split], X.iloc[split:]
                 y_train, y_test = y.iloc[:split], y.iloc[split:]
+                cutoff = str(local.signal_time.iloc[split])
+                known = local.resolved_time.iloc[:split]
+                eligible = known.isna() | (known.astype(str) < cutoff)
+                X_train, y_train = X_train.loc[eligible], y_train.loc[eligible]
                 if len(y_test) < 10 or len(y_train.unique()) < 2 or len(y_test.unique()) < 2:
                     LOGGER.info("AI validation skipped: insufficient temporal holdout diversity.")
                     return False
@@ -1499,33 +1567,52 @@ class AIEngine:
                 if pos < self.min_class_samples or neg < self.min_class_samples:
                     return False
                 spw = float(neg / pos) if pos > 0 else 1.0
-                scaler = StandardScaler()
-                Xs_train = scaler.fit_transform(X_train)
-                Xs_test = scaler.transform(X_test)
+                def evaluate(cols):
+                    scaler = StandardScaler()
+                    model = XGBClassifier(n_estimators=120, max_depth=3, learning_rate=0.04,
+                        subsample=0.8, colsample_bytree=0.8, min_child_weight=3,
+                        reg_alpha=0.1, reg_lambda=1.5, scale_pos_weight=spw,
+                        eval_metric="logloss", random_state=42, n_jobs=1)
+                    model.fit(scaler.fit_transform(X_train[cols]), y_train)
+                    hits = model.predict(scaler.transform(X_test[cols])) == y_test.to_numpy()
+                    return model, scaler, hits
 
-                candidate = XGBClassifier(
-                    n_estimators=120, max_depth=3, learning_rate=0.04,
-                    subsample=0.8, colsample_bytree=0.8, min_child_weight=3,
-                    reg_alpha=0.1, reg_lambda=1.5, scale_pos_weight=spw,
-                    eval_metric="logloss", random_state=42
-                )
-                candidate.fit(Xs_train, y_train)
-                correct = int((candidate.predict(Xs_test) == y_test).sum())
-                self.last_test = (correct, len(y_test))
-                val_acc = correct / len(y_test)
-                self.last_validation_accuracy = val_acc
-                # Do not activate a model that is worse than random on its temporal holdout.
-                if val_acc < 0.50:
-                    LOGGER.warning("AI temporal validation failed: {:.1%}".format(val_acc))
+                old = evaluate(self.FEATURE_COLS)
+                new = evaluate(list(X.columns))
+                n = len(y_test)
+                a, b = int(old[2].sum()), int(new[2].sum())
+                self.last_test = (b, n)
+                self.last_validation_accuracy = b/n
+                lines = [f"آزمون مشترک ({n} نمونه) | قبلی {a/n:.1%} | جدید {b/n:.1%}"]
+                for i, label in enumerate(STRATEGIES, 1):
+                    selected = X_test[f"s{i}"].to_numpy() == 1
+                    size = int(selected.sum())
+                    all_mask = X[f"s{i}"] == 1
+                    history = f"{int(y[all_mask].sum())}/{int(all_mask.sum())}" if all_mask.any() else "—"
+                    if size:
+                        lines.append(f"S{i} {label} | کل برد {history} | آزمون {size} | دقت قبلی {old[2][selected].mean():.1%} | جدید {new[2][selected].mean():.1%}")
+                    else:
+                        lines.append(f"S{i} {label} | کل برد {history} | بدون نمونه در آزمون")
+                lines.append("سیگنال ترکیبی در آمار هر استراتژی مربوط شمرده می‌شود.")
+                self.comparison = lines
+                LOGGER.info("Strategy validation: %s", " | ".join(lines[1:]))
+                LOGGER.info("Paired validation old=%d new=%d n=%d train=%d", a,b,n,len(y_train))
+                use_new = b > a
+                best = max(a,b)
+                if best * 2 < n or (self.is_trained and not use_new):
+                    LOGGER.info("Keeping existing model after paired test")
                     return False
-
-                # Final fit uses all history only after temporal validation succeeds.
-                Xs_all = scaler.fit_transform(X)
-                candidate.fit(Xs_all, y)
-                candidate.get_booster().set_attr(validation_counts=json.dumps(self.last_test))
+                candidate, scaler, _ = new if use_new else old
+                cols = list(X.columns) if use_new else self.FEATURE_COLS
+                candidate.fit(scaler.fit_transform(X[cols]), y)
+                val_acc = best / n
+                selected_test = (best, n)
+                LOGGER.info("Selected %s architecture", "context" if use_new else "baseline")
+                candidate.get_booster().set_attr(validation_counts=json.dumps(selected_test))
                 self.model = candidate
                 self.scaler = scaler
-                self.active_test = self.last_test
+                self.architecture = "جدید" if use_new else "قبلی"
+                self.active_test = selected_test
                 self.is_trained = True
                 self.save()
                 LOGGER.info("AI validation {:.1%}; model trained on {} trades.".format(val_acc, len(X)))
@@ -2185,7 +2272,7 @@ class SignalBot:
         except Exception as exc:
             LOGGER.warning("Telegram destination lookup failed: %s", type(exc).__name__)
         # 🧠 اگر مدل AI پاک شده (deploy جدید) ولی تاریخچه فیدبک در دیتابیس هست، دوباره آموزش بده
-        if not self.ai.is_trained:
+        if not self.ai.comparison:
             try:
                 _ok = await self.ai.retrain()
                 if _ok:
@@ -2214,14 +2301,15 @@ class SignalBot:
         """سیگنال‌های بدون نتیجه را با قیمت بازار برچسب‌گذاری می‌کند (برد/باخت) و مدل را آموزش می‌دهد"""
         try:
             rows = await db_execute(
-                "SELECT alert_id, symbol, interval, direction, entry_price, stop_loss, tp1, timestamp "
-                "FROM signal_history WHERE feedback IS NULL AND alert_id IN (SELECT alert_id FROM trade_features WHERE training_v1=1)"
+                "SELECT alert_id, symbol, interval, direction, entry_price, stop_loss, tp1, timestamp, checked_ms "
+                "FROM signal_history WHERE feedback IS NULL AND label_status IS NULL AND alert_id IN (SELECT alert_id FROM trade_features WHERE training_v1=1)"
             )
         except Exception as e:
             LOGGER.error("Auto learn query error: " + str(e))
             return
         labeled = 0
         now = datetime.now(timezone.utc)
+        minute_cache = {}
         for r in rows:
             try:
                 alert_id, symbol, interval, direction = r[0], r[1], r[2], r[3]
@@ -2235,40 +2323,24 @@ class SignalBot:
                 age_min = (now - ts_dt).total_seconds() / 60.0
                 if age_min < AUTO_LEARN_MIN_MINUTES:
                     continue  # خیلی تازه — هنوز صبر کن
-                klines = await fetch_klines(session, symbol, interval)
-                if not klines:
+                if symbol not in minute_cache:
+                    minute_cache[symbol] = await fetch_klines(session, symbol, "1m")
+                start = int(ts_dt.timestamp() * 1000)
+                end = (start // 60000) * 60000 + AUTO_LEARN_MAX_HOURS * 3600000
+                fb, cursor = judge_minutes(minute_cache[symbol], start, r[8], end,
+                                           int(now.timestamp()*1000), direction, entry, sl, tp1)
+                if fb not in ("good", "bad"):
+                    if fb or cursor != r[8]:
+                        await db_execute("UPDATE signal_history SET checked_ms=?, label_status=? WHERE alert_id=? AND feedback IS NULL",
+                                         (cursor, fb, alert_id))
+                    if fb:
+                        LOGGER.info("Auto-label excluded %s: %s", alert_id, fb)
                     continue
-                start_ms = int(ts_dt.timestamp() * 1000)
-                after = [k for k in klines if int(k[0]) >= start_ms]
-                if not after:
+                outcome = int(fb == "good")
+                if not await record_feedback(alert_id, fb, automatic=True):
                     continue
-                outcome = None
-                fb = None
-                if direction == "LONG":
-                    for k in after:
-                        hi, lo = float(k[2]), float(k[3])
-                        if sl > 0 and lo <= sl:
-                            outcome, fb = 0, "bad"; break
-                        if tp1 > 0 and hi >= tp1:
-                            outcome, fb = 1, "good"; break
-                    if outcome is None and age_min > AUTO_LEARN_MAX_HOURS * 60 and entry > 0:
-                        outcome = 1 if float(after[-1][4]) > entry else 0
-                        fb = "good" if outcome else "bad"
-                else:
-                    for k in after:
-                        hi, lo = float(k[2]), float(k[3])
-                        if sl > 0 and hi >= sl:
-                            outcome, fb = 0, "bad"; break
-                        if tp1 > 0 and lo <= tp1:
-                            outcome, fb = 1, "good"; break
-                    if outcome is None and age_min > AUTO_LEARN_MAX_HOURS * 60 and entry > 0:
-                        outcome = 1 if float(after[-1][4]) < entry else 0
-                        fb = "good" if outcome else "bad"
-                if outcome is not None:
-                    if not await record_feedback(alert_id, fb, automatic=True):
-                        continue
-                    labeled += 1
-                    LOGGER.info("Auto-learn labeled {} {} -> {} (outcome {})".format(symbol, direction, fb, outcome))
+                labeled += 1
+                LOGGER.info("Auto-learn labeled {} {} -> {} (outcome {})".format(symbol, direction, fb, outcome))
             except Exception as e:
                 LOGGER.error("Auto learn row error: " + str(e))
         if labeled > 0:
@@ -2501,13 +2573,14 @@ class SignalBot:
         
         return self.symbol_cache["symbols"]
     async def update_btc(self, session):
+        self.btc_context = None
         try:
             k4h = await fetch_klines(session, "BTCUSDT", "4h")
             if k4h:
                 H = [float(k[2]) for k in k4h[:-1]]
                 L = [float(k[3]) for k in k4h[:-1]]
                 ph, pl = find_pivots(H, L)
-                self.btc_trend = dow_trend(ph, pl)
+                self.btc_trend = self.btc_context = dow_trend(ph, pl)
             k15 = await fetch_klines(session, "BTCUSDT", "15m")
             if k15 and len(k15) >= 2:
                 change = abs(float(k15[-2][4]) - float(k15[-2][1])) / float(k15[-2][1]) * 100
@@ -2693,6 +2766,9 @@ class SignalBot:
             signal["direction"], h4_trend, h1_trend, h1_ob, h1_fvg, h1_liq, signal["entry_price"]
         )
 
+        mask = strategy_mask(signal["strategy"], book=bool(signal.get("book")))
+        btc = getattr(self, "btc_context", None)
+        features.update(zip(CONTEXT, context_values(mask, btc, h1_trend, h4_trend)))
         base_prob = await self.ai.predict(features)
 
         # 📊 Feature 3: News sentiment boost/penalty on AI score
@@ -2796,7 +2872,9 @@ class SignalBot:
         vals = (symbol, features["rsi"], features["spread_pct"], features["vol_ratio"], features["lower_wick_ratio"],
                 features["upper_wick_ratio"], features["trend_code"], features["adx"], features["plus_di"],
                 features["minus_di"], features["price_to_sma7_ratio"], features["atr_pct"], features["orderbook_imbalance"])
-        await db_execute("INSERT INTO trade_features (training_v1,alert_id,{}) VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)".format(cols), (alert_id,) + vals)
+        cols += ",strategy_mask,btc4,tf1,tf4"
+        vals += (mask, btc, h1_trend, h4_trend)
+        await db_execute(f"INSERT INTO trade_features (training_v1,alert_id,{cols}) VALUES (1,?{',?'*len(vals)})", (alert_id,) + vals)
 
         await db_execute(
             "INSERT INTO signal_history (alert_id, symbol, interval, direction, strategy, entry_price, stop_loss, tp1, tp2, tp3, sl_percent, rsi, adx, trend, ai_prob, ai_confidence, ob_imbalance, ob_slippage, ob_stop_hunt, ob_iceberg_bids, ob_iceberg_asks, ob_quality_score, ob_rejection_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -2819,7 +2897,7 @@ class SignalBot:
         delivered = await self.tg.notify_signal(signal, symbol, interval, prob, conf_label, ob, self.btc_trend, alert_id, gemini_result, ob_conf, ob_quality_reason)
         return delivered is not None  # ✅ سیگنال با موفقیت ارسال شد — برای جلوگیری از تکراری بین تایم‌فریم‌ها
 
-    async def send_book(self, symbol, sig, ts):
+    async def send_book(self, symbol, sig, ts, one=None, four=None):
         """One notification per setup candle and direction. No AI or depth verdict."""
         key = f"{symbol}_TL_{ts}_{sig['direction']}"
         if self.book_sent.get(symbol) == key:
@@ -2841,10 +2919,10 @@ class SignalBot:
         LOGGER.info("Book signal delivered: %s", key)
         # Keep history and feature rows paired. Unmeasured OB/AI fields stay NULL.
         await db_execute(
-            "INSERT INTO trade_features (training_v1,alert_id,symbol,rsi,spread_pct,vol_ratio,lower_wick_ratio,"
+            "INSERT INTO trade_features (training_v1,alert_id,strategy_mask,btc4,tf1,tf4,symbol,rsi,spread_pct,vol_ratio,lower_wick_ratio,"
             "upper_wick_ratio,trend_code,adx,plus_di,minus_di,price_to_sma7_ratio,atr_pct) "
-            "VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (key, symbol, sig["rsi"], None, sig["vol_ratio"], sig["lower_wick_ratio"],
+            "VALUES (1,?,8,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (key, getattr(self, "btc_context", None), one, four, symbol, sig["rsi"], None, sig["vol_ratio"], sig["lower_wick_ratio"],
              sig["upper_wick_ratio"], sig["trend_code"], sig["adx"], sig["plus_di"],
              sig["minus_di"], sig["price_to_sma7_ratio"], sig["atr_pct"]))
         await db_execute(
@@ -2913,7 +2991,7 @@ class SignalBot:
                         if symbol not in _fast_set and not _slow_cycle:
                             continue
                         
-                        klines = None
+                        klines = k4h = k1h_data = None
                         if book_only:
                             klines = await fetch_klines(session, symbol, "15m")
                             if not klines:
@@ -2922,7 +3000,11 @@ class SignalBot:
                                 await self.tg.send("📝 Paper | " + note)
                             setup = analyze_signal(klines, symbol, "15m", [], [], book_mode="only")
                             if setup:
-                                await self.send_book(symbol, setup, int(klines[-2][0]))
+                                k4h = await fetch_klines(session, symbol, "4h")
+                                k1h_data = await fetch_klines(session, symbol, "1h")
+                                await self.send_book(symbol, setup, int(klines[-2][0]),
+                                    analyze_1h_structure(k1h_data)[0] if k1h_data else None,
+                                    analyze_4h_direction(k4h)[0] if k4h else None)
                             if btc_paused:
                                 continue
 
@@ -2931,7 +3013,7 @@ class SignalBot:
                             LOGGER.debug("Skipping {}: no volume data".format(symbol))
                             continue
 
-                        k4h = await fetch_klines(session, symbol, "4h")
+                        k4h = k4h or await fetch_klines(session, symbol, "4h")
                         k1d = await fetch_klines(session, symbol, "1d")
                         htf_s, htf_r = htf_sr(k4h, k1d)
 
@@ -2942,7 +3024,7 @@ class SignalBot:
                             LOGGER.debug("15m entry disabled by ALLOWED_TIMEFRAMES for {}".format(symbol))
                             continue
                         k4h_data = k4h
-                        k1h_data = await fetch_klines(session, symbol, "1h")
+                        k1h_data = k1h_data or await fetch_klines(session, symbol, "1h")
                         if klines is None:
                             klines = await fetch_klines(session, symbol, "15m")
                         if not k4h_data or not k1h_data or not klines:
