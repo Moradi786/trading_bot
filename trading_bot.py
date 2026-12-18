@@ -1388,12 +1388,12 @@ class ChartImageAnalyzer:
             LOGGER.error("Gemini analysis error: " + type(e).__name__ + ": " + str(e))
             return None
 
-STRATEGIES = ("RSI+DMI Breakout", "Candle Setup", "HH/LL Breakout", "Trendline")
+STRATEGIES = ("DMI/EMA20", "Candle Setup", "HH/LL Breakout", "Trendline")
 CONTEXT = ["s1","s2","s3","s4","btc4","tf1","tf4"]
 
 
 def strategy_mask(name, alert="", book=False):
-    parts = str(name).split(" + ")
+    parts = str(name).replace("RSI+DMI Breakout", "DMI/EMA20").split(" + ")
     mask = sum(1 << i for i, label in enumerate(STRATEGIES[:3]) if label in parts)
     if book or "_TL_" in str(alert) or any("trendline" in p.lower() for p in parts):
         mask |= 8
@@ -1757,11 +1757,6 @@ def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h
     vol_ratio = cv / avg_v20 if avg_v20 > 0 else 1.0
 
     # ---------- helpers ----------
-    def rsi_history(n=20):
-        vals=[]
-        for i in range(max(15, len(C)-n-1), len(C)-1):
-            vals.append(calc_rsi(C[:i+1]))
-        return vals
     def recent_di_cross(direction, lookback=S1_DI_CROSS_LOOKBACK):
         # Calculate actual +DI/-DI crossover on completed candles only.
         vals=[]
@@ -1775,58 +1770,48 @@ def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h
             if direction == "LONG" and a[0] <= a[1] and b[0] > b[1]: return True
             if direction == "SHORT" and a[1] <= a[0] and b[1] > b[0]: return True
         return False
-    def near_level(price, levels, pct=1.5):
-        return any(lvl > 0 and abs(price-lvl)/lvl*100 <= pct for lvl in levels)
     def range_regime():
         if adx < RANGE_ADX_THRESHOLD: return True
         r20=(max(H[-20:])-min(L[-20:]))/cc*100
         atr_pct=atr/cc*100
         return r20 < max(1.5*atr_pct, 1.0)
 
-    # ---------- Strategy 1: RSI + real DI cross + ADX + momentum ----------
-    rv = rsi_history(20); prev_hi = max(rv) if rv else rsi_prev; prev_lo = min(rv) if rv else rsi_prev
-    s1_long = (rsi >= S1_RSI_LONG and rsi > rsi_prev and rsi >= prev_hi and
-               pdi > mdi and adx >= S1_MIN_ADX and recent_di_cross("LONG") and
-               vol_ratio >= S1_MIN_VOLUME_RATIO and cc > ema20)
-    s1_short = (rsi <= S1_RSI_SHORT and rsi < rsi_prev and rsi <= prev_lo and
-                mdi > pdi and adx >= S1_MIN_ADX and recent_di_cross("SHORT") and
-                vol_ratio >= S1_MIN_VOLUME_RATIO and cc < ema20)
+    # S1: directional crossover with EMA20. RSI and ADX remain model features.
+    s1_long = pdi > mdi and recent_di_cross("LONG") and cc > ema20
+    s1_short = mdi > pdi and recent_di_cross("SHORT") and cc < ema20
 
-    # ---------- Strategy 2: reversal candle + location + volume + prior candle ----------
+    # S2: reversal candle and prior candle.
     shadow_big=S2_SHADOW_BIG; shadow_small=S2_SHADOW_SMALL
-    s2_vol_ok = vol_ratio >= S2_VOLUME_RATIO
-    s2_near_support = near_level(cl, htf_s, S2_SR_PROXIMITY_PCT) if S2_SR_FILTER else True
-    s2_near_resistance = near_level(ch, htf_r, S2_SR_PROXIMITY_PCT) if S2_SR_FILTER else True
     close_pos = (cc-cl)/rng
     prev_bear = O[-2] > C[-2] if len(C) >= 2 else False
     prev_bull = O[-2] < C[-2] if len(C) >= 2 else False
     s2_long = (lw >= shadow_big*body and uw <= shadow_small*body and close_pos >= 0.60 and
-               prev_bear and s2_vol_ok and s2_near_support and cc >= cl and cc <= ema20*1.01)
+               prev_bear and cc >= cl and cc <= ema20*1.01)
     s2_short = (uw >= shadow_big*body and lw <= shadow_small*body and close_pos <= 0.40 and
-                prev_bull and s2_vol_ok and s2_near_resistance and cc >= ema20*0.99)
+                prev_bull and cc >= ema20*0.99)
 
-    # ---------- Strategy 3: confirmed swing breakout + volume + body + anti-fakeout ----------
+    # ---------- Strategy 3: confirmed swing breakout + body + anti-fakeout ----------
     swing_order=5; hh=_swing_high(H, swing_order); ll=_swing_low(L, swing_order)
     body_ratio=body/rng; range_market=range_regime()
     s3_long = bool(hh is not None and cc > hh + S3_BREAKOUT_ATR_BUFFER*atr and
-                   vol_ratio >= S3_VOLUME_RATIO and body_ratio >= S3_MIN_BODY_RATIO and cc > sma7 and
-                   (cc-hh)/atr <= MAX_BREAKOUT_EXTENSION_ATR and not range_market)
+                   body_ratio >= S3_MIN_BODY_RATIO and cc > sma7 and
+                   (cc-hh)/atr <= MAX_BREAKOUT_EXTENSION_ATR)
     s3_short = bool(ll is not None and cc < ll - S3_BREAKOUT_ATR_BUFFER*atr and
-                    vol_ratio >= S3_VOLUME_RATIO and body_ratio >= S3_MIN_BODY_RATIO and cc < sma7 and
-                    (ll-cc)/atr <= MAX_BREAKOUT_EXTENSION_ATR and not range_market)
+                    body_ratio >= S3_MIN_BODY_RATIO and cc < sma7 and
+                    (ll-cc)/atr <= MAX_BREAKOUT_EXTENSION_ATR)
 
-    # ---------- Direction must respect 4H bias; 1H structure is also required ----------
+    # S1-S3 require 1H alignment. 4H remains available as model context.
     # TL_STRICT_FILTERS=1 restores all five optional checks for strategy 4.
     loose_tl = book_mode == "only" or not tl.enabled("STRICT_FILTERS")
     candidates=[]
     for direction in ("LONG","SHORT"):
         if direction == "LONG":
-            active=[(s1_long,S1_SCORE,"RSI+DMI Breakout"),(s2_long,S2_SCORE,"Candle Setup"),(s3_long,S3_SCORE,"HH/LL Breakout")]
-            if book_mode != "only" and (h4_trend != "BULLISH" or h1_trend != "BULLISH"):
+            active=[(s1_long,S1_SCORE,"DMI/EMA20"),(s2_long,S2_SCORE,"Candle Setup"),(s3_long,S3_SCORE,"HH/LL Breakout")]
+            if book_mode != "only" and h1_trend != "BULLISH":
                 continue
         else:
-            active=[(s1_short,S1_SCORE,"RSI+DMI Breakout"),(s2_short,S2_SCORE,"Candle Setup"),(s3_short,S3_SCORE,"HH/LL Breakout")]
-            if book_mode != "only" and (h4_trend != "BEARISH" or h1_trend != "BEARISH"):
+            active=[(s1_short,S1_SCORE,"DMI/EMA20"),(s2_short,S2_SCORE,"Candle Setup"),(s3_short,S3_SCORE,"HH/LL Breakout")]
+            if book_mode != "only" and h1_trend != "BEARISH":
                 continue
         if body == 0:
             active = []
@@ -1845,9 +1830,11 @@ def analyze_signal(klines, symbol, interval, htf_s, htf_r, h4_trend="NEUTRAL", h
         score=sum(w for ok,w,_ in active if ok)
         names=[name for ok,_,name in active if ok]
         if not names: continue
-        score += MTF_4H_SCORE + MTF_1H_SCORE
-        if adx >= 25: score += 5
-        if vol_ratio >= 1.5: score += 5
+        score += MTF_1H_SCORE
+        if book:
+            score += MTF_4H_SCORE
+            if adx >= 25: score += 5
+            if vol_ratio >= 1.5: score += 5
         if (book and loose_tl) or score >= MIN_SIGNAL_SCORE:
             candidates.append((min(score,100),direction,names,book))
     if not candidates:
@@ -2264,6 +2251,7 @@ class SignalBot:
             binance_limiter.pause(3600)
             await db_execute("INSERT OR IGNORE INTO bot_stats(key,value) VALUES ('binance_resume',?)",
                              (int(time.time()) + 3601,))
+        LOGGER.info("S1-S3 filters removed: 2,4,6,7,8,9,10,14; 1H required; score floor=%s; weights=%s", MIN_SIGNAL_SCORE, (S1_SCORE,S2_SCORE,S3_SCORE,MTF_1H_SCORE))
         LOGGER.info("Trendline standalone mode: %s", tl.enabled("BOOK_ONLY", "1") and tl.enabled("ENABLED", "1"))
         asyncio.create_task(self.tg.command_listener())
         try:
@@ -2614,35 +2602,7 @@ class SignalBot:
         except Exception as _e:
             LOGGER.error("Dedup DB check error: " + str(_e))
 
-        # ⛔ News blackout: no signals around FOMC / manual major events
-        _blk, _blk_ev = (False, None) if signal.get("tl_relaxed") else news_blackout_active()
-        if _blk:
-            LOGGER.info("Skipping {} {}: news blackout active (event {})".format(
-                symbol, signal["direction"], _blk_ev))
-            return
-
-        # 📰 News sentiment (CryptoPanic) - cached per symbol, used by block filter AND AI boost
-        _ratio, _votes = None, 0
-        if not signal.get("tl_relaxed") and (NEWS_SENTIMENT_FILTER or NEWS_AI_SCORE) and CRYPTOPANIC_API_KEY:
-            try:
-                if not hasattr(self, "_news_cache"):
-                    self._news_cache = {}
-                _nc = self._news_cache.get(symbol)
-                if _nc and (now - _nc[0]) < NEWS_CACHE_MINUTES * 60:
-                    _ratio, _votes = _nc[1], _nc[2]
-                else:
-                    _ratio, _votes = await fetch_news_sentiment(session, symbol)
-                    self._news_cache[symbol] = (now, _ratio, _votes)
-                if _ratio is not None and NEWS_SENTIMENT_FILTER:
-                    if signal["direction"] == "LONG" and (1.0 - _ratio) >= NEWS_BLOCK_RATIO:
-                        LOGGER.info("Skipping {} LONG: bearish news {:.0%} ({} votes)".format(symbol, 1.0 - _ratio, _votes))
-                        return
-                    if signal["direction"] == "SHORT" and _ratio >= NEWS_BLOCK_RATIO:
-                        LOGGER.info("Skipping {} SHORT: bullish news {:.0%} ({} votes)".format(symbol, _ratio, _votes))
-                        return
-            except Exception as _ne:
-                LOGGER.error("News filter error: " + str(_ne))
-        
+        # News alerts remain informational for S1-S3.
         # Check daily signal limit
         if MAX_DAILY_SIGNALS > 0 and self._daily_signals_count >= MAX_DAILY_SIGNALS:
             LOGGER.info("Daily signal limit reached ({}/{}). Skipping {}.".format(
@@ -2723,10 +2683,10 @@ class SignalBot:
         # Filter: allowed strategies only (عدد 1/2/3 یا نام استراتژی — هر دو قبول می‌شود)
         if ALLOWED_STRATEGIES:
             signal_strategies = signal.get("strategy", "").split(" + ")
-            _strategy_map = {"1": "RSI+DMI Breakout", "2": "Candle Setup", "3": "HH/LL Breakout"}
+            _strategy_map = {"1": "DMI/EMA20", "2": "Candle Setup", "3": "HH/LL Breakout"}
             _allowed = set()
             for _s in ALLOWED_STRATEGIES:
-                _allowed.add(_strategy_map.get(_s, _s))
+                _allowed.add(_strategy_map.get(_s, _s.replace("RSI+DMI Breakout", "DMI/EMA20")))
             if not any(s in _allowed for s in signal_strategies):
                 LOGGER.info("Strategy filter rejected {}: {} not in allowed list".format(
                     symbol, signal.get("strategy", "")))
@@ -2763,7 +2723,7 @@ class SignalBot:
 
         # MTF Confluence Adjustment
         mtf_adjustment, mtf_reasons = check_mtf_confluence(
-            signal["direction"], h4_trend, h1_trend, h1_ob, h1_fvg, h1_liq, signal["entry_price"]
+            signal["direction"], h4_trend if signal.get("book") else "NEUTRAL", h1_trend, h1_ob, h1_fvg, h1_liq, signal["entry_price"]
         )
 
         mask = strategy_mask(signal["strategy"], book=bool(signal.get("book")))
@@ -2771,24 +2731,7 @@ class SignalBot:
         features.update(zip(CONTEXT, context_values(mask, btc, h1_trend, h4_trend)))
         base_prob = await self.ai.predict(features)
 
-        # 📊 Feature 3: News sentiment boost/penalty on AI score
-        news_adjustment = 0.0
-        if NEWS_AI_SCORE and _ratio is not None:
-            if signal["direction"] == "LONG":
-                if _ratio >= NEWS_BLOCK_RATIO:
-                    news_adjustment = NEWS_AI_BOOST          # خبرها مثبت → تقویت لانگ
-                elif (1.0 - _ratio) >= NEWS_BLOCK_RATIO:
-                    news_adjustment = -NEWS_AI_BOOST         # خبرها منفی → جریمه لانگ
-            else:
-                if (1.0 - _ratio) >= NEWS_BLOCK_RATIO:
-                    news_adjustment = NEWS_AI_BOOST          # خبرها منفی → تقویت شارت
-                elif _ratio >= NEWS_BLOCK_RATIO:
-                    news_adjustment = -NEWS_AI_BOOST         # خبرها مثبت → جریمه شارت
-            if news_adjustment != 0.0:
-                LOGGER.info("News AI adjustment {} {}: {:+.1%} (bull ratio {:.0%}, {} votes)".format(
-                    symbol, signal["direction"], news_adjustment, _ratio, _votes))
-
-        prob = min(1.0, max(0.0, base_prob + mtf_adjustment + news_adjustment))
+        prob = min(1.0, max(0.0, base_prob + mtf_adjustment))
         conf_label = self.ai.confidence_label(prob)
         
         # Filter: minimum AI confidence
@@ -2802,38 +2745,6 @@ class SignalBot:
             LOGGER.info("AI not trained yet ({}). Skipping AI confidence filter for {}.".format(
                 "need {} feedbacks".format(self.ai.min_samples), symbol))
         
-        # 🎯 فیلتر عبور RSI (خرید: رد شدن از ۳۲ به بالا یا شکست ۷۰ — فروش برعکس)
-        _rsi = signal.get("rsi", 50)
-        _rsi_prev = signal.get("rsi_prev", _rsi)
-        if signal["direction"] == "LONG":
-            if RSI_LONG_CROSS > 0:
-                _cross = _rsi_prev <= RSI_LONG_CROSS < _rsi
-                _break = RSI_LONG_BREAK > 0 and _rsi_prev <= RSI_LONG_BREAK < _rsi
-                if not (_cross or _break):
-                    LOGGER.info("RSI cross rejected LONG {}: RSI {:.1f}->{:.1f} (need cross>{} or break>{})".format(
-                        symbol, _rsi_prev, _rsi, RSI_LONG_CROSS, RSI_LONG_BREAK))
-                    return
-            elif MIN_RSI_LONG > 0 and _rsi < MIN_RSI_LONG:
-                LOGGER.info("RSI filter rejected LONG {}: RSI {:.1f} < {:.1f}".format(symbol, _rsi, MIN_RSI_LONG))
-                return
-        if signal["direction"] == "SHORT":
-            if RSI_SHORT_CROSS > 0:
-                _cross = _rsi_prev >= RSI_SHORT_CROSS > _rsi
-                _break = RSI_SHORT_BREAK > 0 and _rsi_prev >= RSI_SHORT_BREAK > _rsi
-                if not (_cross or _break):
-                    LOGGER.info("RSI cross rejected SHORT {}: RSI {:.1f}->{:.1f}".format(symbol, _rsi_prev, _rsi))
-                    return
-            elif MAX_RSI_SHORT > 0 and _rsi > MAX_RSI_SHORT:
-                LOGGER.info("RSI filter rejected SHORT {}: RSI {:.1f} > {:.1f}".format(symbol, _rsi, MAX_RSI_SHORT))
-                return
-        
-        # Filter: minimum ADX
-        if MIN_ADX > 0 and signal["adx"] < MIN_ADX:
-            LOGGER.info("ADX filter rejected {}: ADX {:.1f} < {:.1f}".format(
-                symbol, signal["adx"], MIN_ADX))
-            return
-        
-
         if mtf_reasons:
             LOGGER.info("MTF {}: {} | Adjustment: {:+.2f}".format(symbol, ", ".join(mtf_reasons), mtf_adjustment))
 
@@ -3018,7 +2929,7 @@ class SignalBot:
                         htf_s, htf_r = htf_sr(k4h, k1d)
 
                         # ================= MTF PIPELINE =================
-                        # 4H = primary bias, 1H = market structure, 15M = entry only.
+                        # 4H = model context, 1H = market structure, 15M = entry only.
                         interval = "15m"
                         if ALLOWED_TIMEFRAMES and interval not in ALLOWED_TIMEFRAMES:
                             LOGGER.debug("15m entry disabled by ALLOWED_TIMEFRAMES for {}".format(symbol))
@@ -3027,12 +2938,12 @@ class SignalBot:
                         k1h_data = k1h_data or await fetch_klines(session, symbol, "1h")
                         if klines is None:
                             klines = await fetch_klines(session, symbol, "15m")
-                        if not k4h_data or not k1h_data or not klines:
+                        if not k1h_data or not klines:
                             continue
                         if not book_only:
                             for note in self.paper.update(symbol, klines[:-1]):
                                 await self.tg.send("📝 Paper | " + note)
-                        h4_trend, h4_levels, h4_ob = analyze_4h_direction(k4h_data)
+                        h4_trend, h4_levels, h4_ob = analyze_4h_direction(k4h_data) if k4h_data else (None, [], [])
                         h1_trend, h1_breaks, h1_fvg, h1_liq, h1_ob = analyze_1h_structure(k1h_data)
                         # Support/resistance for the 15m candle uses 4H + 1H structure.
                         h1_h = [float(k[2]) for k in k1h_data[:-1]]; h1_l = [float(k[3]) for k in k1h_data[:-1]]
@@ -3044,15 +2955,6 @@ class SignalBot:
                                              book_mode="skip" if book_only else None)
                         if not sig:
                             continue
-
-                        # BTC macro filter remains an additional market-wide veto.
-                        if not sig.get("tl_relaxed") and FILTER_BTC_TREND and symbol != "BTCUSDT":
-                            _btc_ex = symbol.replace("USDT", "").replace("BUSD", "")
-                            if _btc_ex not in BTC_TREND_EXCEPTIONS:
-                                if sig["direction"] == "LONG" and self.btc_trend == "BEARISH":
-                                    continue
-                                if sig["direction"] == "SHORT" and self.btc_trend == "BULLISH":
-                                    continue
 
                         # Candle lock + persistent alert id: same 15m candle cannot create another signal.
                         ts_rounded = int(klines[-2][0])
@@ -3092,7 +2994,7 @@ class SignalBot:
                                         "⚠️ *News Alert | هشدار خبر مهم*\n\n"
                                         "Major event in ~{:.0f} min | رویداد مهم در ~{:.0f} دقیقه دیگر\n"
                                         "Time | زمان: `{}`\n\n"
-                                        "ربات در پنجره خبر ساکت می‌شه — مراقب پوزیشن‌های باز باش!".format(
+                                        "ارسال سیگنال هنگام خبر ادامه دارد.".format(
                                             _mins, _mins, _ev.strftime("%Y-%m-%d %H:%M UTC")))
                                     LOGGER.info("News alert sent for event {}".format(_key))
                         except Exception as _ae:
