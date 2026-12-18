@@ -24,7 +24,7 @@ import matplotlib.pyplot as plt
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
 import joblib
-from telegram.error import Conflict
+from telegram.error import Conflict, RetryAfter
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from aiohttp import web
@@ -443,30 +443,30 @@ async def init_database():
 # 2. Rate Limiting
 # ==========================================================
 class RateLimiter:
-    def __init__(self, rate=10, per=1):
-        self.rate = rate
-        self.per = per
-        self.tokens = float(rate)
-        self.updated_at = time.monotonic()
+    """Space starts across all endpoints of one exchange."""
+    def __init__(self, rate=5, per=1):
+        self.spacing = per / rate
+        self.next_start = self.paused_until = 0.0
         self.lock = asyncio.Lock()
 
     async def acquire(self):
         async with self.lock:
-            now = time.monotonic()
-            elapsed = now - self.updated_at
-            self.tokens = min(self.rate, self.tokens + elapsed * (self.rate / self.per))
-            self.updated_at = now
-            if self.tokens < 1:
-                wait = (1 - self.tokens) * (self.per / self.rate)
-                await asyncio.sleep(wait)
-                self.tokens = 0
-            else:
-                self.tokens -= 1
+            if time.monotonic() < self.paused_until:
+                return False
+            await asyncio.sleep(max(0, self.next_start - time.monotonic()))
+            if time.monotonic() < self.paused_until:
+                return False
+            self.next_start = time.monotonic() + self.spacing
+            return True
 
-binance_limiter = RateLimiter(rate=20, per=1)
-bybit_limiter = RateLimiter(rate=10, per=1)
-okx_limiter = RateLimiter(rate=10, per=1)
-bitget_limiter = RateLimiter(rate=10, per=1)
+    def pause(self, seconds):
+        self.paused_until = max(self.paused_until, time.monotonic() + seconds)
+
+
+binance_limiter = RateLimiter(rate=2)
+bybit_limiter = RateLimiter()
+okx_limiter = RateLimiter()
+bitget_limiter = RateLimiter()
 
 # ==========================================================
 # 3. Exchanges (Klines)
@@ -590,6 +590,12 @@ def weekly_move_score(klines):
     except Exception:
         return None
 
+def _market_symbol(ex, symbol):
+    if ex["name"] == "OKX" and symbol.endswith("USDT"):
+        return symbol[:-4] + "-USDT"
+    return symbol
+
+
 async def fetch_klines(session, symbol, interval):
     # اگر نماد طلا باشد، از Spot exchanges استفاده کن
     if symbol in GOLD_SYMBOLS:
@@ -599,12 +605,11 @@ async def fetch_klines(session, symbol, interval):
         exchanges_to_try = KLINES_EXCHANGES
 
     for ex in sorted(exchanges_to_try, key=lambda x: ("Binance" in x["name"], -x["weight"])):
-        if _binance_skip(ex):
-            continue
         try:
-            await ex["limiter"].acquire()
+            if not await ex["limiter"].acquire():
+                continue
             mi = ex["interval_map"].get(interval, interval)
-            url = ex["url"].format(symbol=symbol, interval=mi)
+            url = ex["url"].format(symbol=_market_symbol(ex, symbol), interval=mi)
             async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as r:
                 if r.status == 200:
                     data = await r.json()
@@ -612,9 +617,10 @@ async def fetch_klines(session, symbol, interval):
                     if klines and len(klines) >= 50:
                         ok, _ = validate_klines(klines, symbol)
                         if ok: return klines
-                elif r.status in (418, 429) and "Binance" in ex["name"]:
-                    _mark_binance_banned(r)
-        except: pass
+                elif r.status in (418, 429):
+                    await _exchange_pause(ex["limiter"], r)
+        except Exception as exc:
+            LOGGER.debug("Candle fetch failed %s %s", ex["name"], type(exc).__name__)
         await asyncio.sleep(0.05)
     return None
 
@@ -678,23 +684,39 @@ OB_EXCHANGES = [e for e in EXCHANGES if "Spot" not in e["name"]]
 SPOT_OB_EXCHANGES = [e for e in EXCHANGES if "Spot" in e["name"]]
 LOGGER.info("Order book exchanges active: {}".format(", ".join(e["name"] for e in EXCHANGES)))
 
-# ⛔ Backoff اتوماتیک Binance وقتی ریتمیت (418) میشود — از ۵ دقیقه سکوت استفاده میکند
 BINANCE_BAN_SECONDS = int(os.getenv("BINANCE_BAN_SECONDS", "300"))
-_binance_ban_until = 0.0
 
-def _binance_skip(ex):
-    """بعد از 418، Binance را موقتاً رد کن و از بقیه صرافی‌ها استفاده کن"""
-    if "Binance" not in ex.get("name", ""):
-        return False
-    return time.time() < _binance_ban_until
 
-def _mark_binance_banned(r):
-    global _binance_ban_until
-    value = r.headers.get("Retry-After", "").strip()
-    seconds = int(value) if value.isdecimal() and len(value)<=10 else 0
-    delay = max(seconds, BINANCE_BAN_SECONDS, 3600 if r.status == 418 else 60)
-    _binance_ban_until = max(_binance_ban_until, time.time()+delay)
-    LOGGER.warning("Binance HTTP %s, using alternate feeds for %ss", r.status, delay)
+async def _exchange_pause(limiter, response):
+    import re
+    from email.utils import parsedate_to_datetime
+    value = response.headers.get("Retry-After", "").strip()
+    delay = 3600 if response.status == 418 else 60
+    if limiter is binance_limiter:
+        delay = max(delay, BINANCE_BAN_SECONDS)
+    if value.isdecimal():
+        delay = max(delay, int(value))
+    elif value:
+        try:
+            delay = max(delay, parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    limiter.pause(delay + 2)
+    if limiter is binance_limiter:
+        try:
+            match = re.search(r"banned until\s+(\d{10,13})\b", await response.text(), re.I)
+            if match:
+                until = int(match[1])
+                delay = max(delay, (until / 1000 if until > 10**11 else until) - time.time())
+                limiter.pause(delay + 2)
+        except Exception:
+            pass
+        await db_execute("INSERT INTO bot_stats(key,value) VALUES ('binance_resume',?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=max(value,excluded.value)",
+                         (int(time.time() + delay + 3),))
+    LOGGER.warning("Exchange %s HTTP %s, paused for %.0fs", response.url.host, response.status, delay + 2)
+
+
 
 
 def _parse_bybit_ob(data):
@@ -741,12 +763,11 @@ async def fetch_order_book(session, symbol, limit=50):
         ob_to_try = OB_EXCHANGES
 
     for ex in sorted(ob_to_try, key=lambda x: "Binance" in x["name"]):
-        if _binance_skip(ex):
-            continue
         for attempt in range(2):
             try:
-                await ex["limiter"].acquire()
-                url = ex["url"].format(symbol=symbol, limit=limit)
+                if not await ex["limiter"].acquire():
+                    break
+                url = ex["url"].format(symbol=_market_symbol(ex, symbol), limit=limit)
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as r:
                     if r.status == 200:
                         data = await r.json()
@@ -756,8 +777,8 @@ async def fetch_order_book(session, symbol, limit=50):
                             return bids, asks, ex["name"]
                         else:
                             LOGGER.warning("{} OB shallow for {}: bids={}, asks={}".format(ex['name'], symbol, len(bids), len(asks)))
-                    elif r.status in (418, 429) and "Binance" in ex["name"]:
-                        _mark_binance_banned(r)
+                    elif r.status in (418, 429):
+                        await _exchange_pause(ex["limiter"], r)
                         break
                     else:
                         LOGGER.warning("{} OB HTTP {} for {}".format(ex['name'], r.status, symbol))
@@ -1650,6 +1671,8 @@ class TelegramManager:
         self.bot = Bot(token=token)
         self.chat_id = int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
         self.destination_retry = 0
+        self.send_lock = asyncio.Lock()
+        self.next_send = 0.0
         self.sent_alerts = {}
         self.chart_analyzer = chart_analyzer
         self.ai_engine = ai_engine
@@ -1661,13 +1684,27 @@ class TelegramManager:
         return user_id in self.allowed_users
 
     async def send(self, text, reply_markup=None, chat_id=None, retries=3):
+        async with self.send_lock:
+            return await self._send_serial(text, reply_markup, chat_id, retries)
+
+    async def _send_serial(self, text, reply_markup, chat_id, retries):
         target = chat_id if chat_id is not None else self.chat_id
         if chat_id is None and time.monotonic() < self.destination_retry:
             return None
         for i in range(retries):
             try:
+                await asyncio.sleep(max(0, self.next_send - time.monotonic()))
+                self.next_send = time.monotonic() + 3.2
                 m = await self.bot.send_message(chat_id=target, text=text, parse_mode=ParseMode.MARKDOWN, reply_markup=reply_markup)
                 return m
+            except RetryAfter as exc:
+                delay = exc.retry_after
+                seconds = delay.total_seconds() if isinstance(delay, timedelta) else float(delay)
+                self.next_send = max(self.next_send, time.monotonic() + seconds + 1)
+                LOGGER.warning("Telegram send paused %.1fs (attempt %d)", seconds + 1, i + 1)
+                if i + 1 == retries:
+                    LOGGER.error("Telegram send exhausted retries after flood control")
+                    return None
             except Exception as e:
                 if "chat not found" in str(e).lower():
                     if chat_id is None:
@@ -1804,7 +1841,7 @@ class TelegramManager:
                         LOGGER.warning("Unauthorized access from user: {}".format(user_id))
                         if u.message:
                             try:
-                                await self.bot.send_message(
+                                await self.send(
                                     chat_id=u.message.chat_id, 
                                     text="⛔ Access denied. You are not authorized to use this bot."
                                 )
@@ -1989,6 +2026,14 @@ class SignalBot:
 
     async def start(self):
         await init_database()
+        saved = await db_execute("SELECT value FROM bot_stats WHERE key='binance_resume'")
+        if saved:
+            binance_limiter.pause(max(0, saved[0][0] - time.time()))
+        else:
+            # First rollout may overlap a ban reported by the previous version.
+            binance_limiter.pause(3600)
+            await db_execute("INSERT OR IGNORE INTO bot_stats(key,value) VALUES ('binance_resume',?)",
+                             (int(time.time()) + 3601,))
         LOGGER.info("Trendline standalone mode: %s", tl.enabled("BOOK_ONLY", "1") and tl.enabled("ENABLED", "1"))
         asyncio.create_task(self.tg.command_listener())
         try:
@@ -2090,7 +2135,11 @@ class SignalBot:
     async def paxg_volume(self, session):
         try:
             url = "https://api.bybit.com/v5/market/tickers"
+            if not await bybit_limiter.acquire():
+                raise RuntimeError("Bybit cooling down")
             async with session.get(url, params={"category":"spot", "symbol":"PAXGUSDT"}, timeout=10) as r:
+                if r.status in (418, 429):
+                    await _exchange_pause(bybit_limiter, r)
                 if r.status == 200:
                     data = await r.json()
                     for row in data.get("result", {}).get("list", []):
@@ -2130,7 +2179,7 @@ class SignalBot:
             vols = {}
             
             # === ۱. گرفتن کریپتوها از Binance Futures ===
-            if not _binance_skip({"name":"Binance"}):
+            if await binance_limiter.acquire():
                 try:
                     url = BINANCE_FUTURES_TICKER_URL
                     async with session.get(url, timeout=15) as r:
@@ -2152,17 +2201,19 @@ class SignalBot:
                             LOGGER.info("{} crypto symbols loaded from Binance (24h vol > {} BTC = {:,.0f} USDT).".format(
                                 len(syms), MIN_BTC_VOLUME, min_vol_usdt))
                         elif r.status in (418, 429):
-                            _mark_binance_banned(r)
+                            await _exchange_pause(binance_limiter, r)
                         else:
                             LOGGER.error("Failed to fetch Binance 24hr ticker: HTTP {}".format(r.status))
                 except Exception as e:
                     LOGGER.error("Binance symbol fetch error: " + str(e))
 
             # === ۱.ب) Fallback: اگر Binance بلاک بود، از Bybit ===
-            if not syms:
+            if not syms and await bybit_limiter.acquire():
                 try:
                     bybit_url = os.getenv("BYBIT_TICKERS_URL", "https://api.bybit.com/v5/market/tickers?category=linear")
                     async with session.get(bybit_url, timeout=15) as r:
+                        if r.status in (418, 429):
+                            await _exchange_pause(bybit_limiter, r)
                         if r.status == 200:
                             data = await r.json()
                             items = data.get("result", {}).get("list", [])
@@ -2184,10 +2235,12 @@ class SignalBot:
                     LOGGER.error("Bybit symbol fallback error: " + str(e))
 
             # === ۱.ج) Fallback دوم: اگر Bybit هم نشد، از OKX ===
-            if not syms:
+            if not syms and await okx_limiter.acquire():
                 try:
                     okx_url = os.getenv("OKX_TICKERS_URL", "https://www.okx.com/api/v5/market/tickers?instType=SWAP")
                     async with session.get(okx_url, timeout=15) as r:
+                        if r.status in (418, 429):
+                            await _exchange_pause(okx_limiter, r)
                         if r.status == 200:
                             data = await r.json()
                             items = data.get("data", [])
@@ -2666,7 +2719,7 @@ class SignalBot:
                         if ALLOWED_TIMEFRAMES and interval not in ALLOWED_TIMEFRAMES:
                             LOGGER.debug("15m entry disabled by ALLOWED_TIMEFRAMES for {}".format(symbol))
                             continue
-                        k4h_data = await fetch_klines(session, symbol, "4h")
+                        k4h_data = k4h
                         k1h_data = await fetch_klines(session, symbol, "1h")
                         if klines is None:
                             klines = await fetch_klines(session, symbol, "15m")
