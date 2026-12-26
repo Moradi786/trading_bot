@@ -28,6 +28,7 @@ from telegram.error import Conflict, RetryAfter
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from aiohttp import web
+import marketdata
 import moneyflow
 
 try:
@@ -400,6 +401,7 @@ async def init_database():
             "outcome INTEGER DEFAULT NULL", "alert_id TEXT", "training_v1 INTEGER NOT NULL DEFAULT 0",
         ],
         "signal_history": [
+            "market_score INTEGER", "market_max INTEGER", "market_data TEXT",
             "checked_ms INTEGER", "label_status TEXT", "resolved_at DATETIME",
             "interval TEXT", "direction TEXT", "strategy TEXT",
             "entry_price REAL", "stop_loss REAL", "tp1 REAL", "tp2 REAL", "tp3 REAL",
@@ -1930,7 +1932,7 @@ class TelegramManager:
                     return None
                 await asyncio.sleep(2 ** i)
 
-    async def notify_signal(self, signal, symbol, interval, ai_prob, ai_conf, ob_data, btc_trend, alert_id, gemini_result=None, ob_conf_score=None, ob_quality_status=None):
+    async def notify_signal(self, signal, symbol, interval, ai_prob, ai_conf, ob_data, btc_trend, alert_id, gemini_result=None, ob_conf_score=None, ob_quality_status=None, market=None):
         tv = "https://www.tradingview.com/chart/?symbol=BINANCE:{}".format(symbol)
         dir_emoji = "🟢" if signal["direction"] == "LONG" else "🔴"
         conf_emoji = "🔥" if ai_prob >= 0.75 else ("✅" if ai_prob >= 0.60 else ("⚠️" if ai_prob >= 0.55 else "❓"))
@@ -2000,6 +2002,7 @@ class TelegramManager:
         ])
         if signal.get("book"):
             msg += tl.summary(signal)
+        msg += marketdata.signal_text(market)
         return await self.send(msg, reply_markup=kb)
 
     async def notify_feedback(self, alert_id, feedback_type):
@@ -2090,6 +2093,16 @@ class TelegramManager:
                                     LOGGER.error("Money flow: " + str(e))
                             asyncio.create_task(_flow())
                             continue
+                        if parts[0] == "/coin":
+                            asyncio.create_task(marketdata.send_coin(self, parts[1] if len(parts) > 1 else "BTC", cid))
+                            continue
+                        if parts[0] == "/market":
+                            rows = await db_execute(
+                                "SELECT market_score, market_max, sum(CASE WHEN feedback='good' THEN 1 ELSE 0 END), "
+                                "sum(CASE WHEN feedback IN ('good','bad') THEN 1 ELSE 0 END), count(*) FROM signal_history "
+                                "WHERE market_max > 0 GROUP BY market_max, market_score ORDER BY market_max DESC, market_score DESC")
+                            await self.send(marketdata.results_text(rows), chat_id=cid)
+                            continue
                         if parts[0] == "/stats":
                             rows = await db_execute("SELECT key, value FROM bot_stats")
                             stats = {r[0]: r[1] for r in rows}
@@ -2171,6 +2184,8 @@ class TelegramManager:
                                 "▫️ `/result ALERT_ID win/loss` — Report result | گزارش نتیجه\n"
                                 "▫️ `/analyze` — Chart analysis | تحلیل چارت\n"
                                 "▫️ `/flow 1h` — Money flow | جریان پول (5m, 15m, 1h, 4h, 1d)\n"
+                                "▫️ `/coin BTC` — Futures data | OI، Funding، لیکوییدیشن\n"
+                                "▫️ `/market` — Market check results | نتیجهٔ تأیید بازار\n"
                                 "▫️ `/help` — Help | راهنما\n\n"
                                 "💡 *How to use | نحوه استفاده:*\n"
                                 "1. Wait for signal | منتظر سیگنال بمون\n"
@@ -2820,8 +2835,20 @@ class SignalBot:
             self._last_signal_time = {}
         self._last_signal_time["{}_{}".format(symbol, signal["direction"])] = time.time()
 
-        delivered = await self.tg.notify_signal(signal, symbol, interval, prob, conf_label, ob, self.btc_trend, alert_id, gemini_result, ob_conf, ob_quality_reason)
+        market = await marketdata.confirm(symbol, signal["direction"])
+        await self.save_market(alert_id, market)
+        delivered = await self.tg.notify_signal(signal, symbol, interval, prob, conf_label, ob, self.btc_trend, alert_id, gemini_result, ob_conf, ob_quality_reason, market)
         return delivered is not None  # ✅ سیگنال با موفقیت ارسال شد — برای جلوگیری از تکراری بین تایم‌فریم‌ها
+
+    async def save_market(self, alert_id, market):
+        """Store the market check for later comparison. A failure never stops a signal."""
+        if not market:
+            return
+        try:
+            await db_execute("UPDATE signal_history SET market_score=?, market_max=?, market_data=? WHERE alert_id=?",
+                             (market["score"], market["max"], market["data"], alert_id))
+        except Exception as e:
+            LOGGER.error("Market check not saved: " + str(e))
 
     async def send_book(self, symbol, sig, ts, one=None, four=None):
         """One notification per setup candle and direction. No AI or depth verdict."""
@@ -2833,6 +2860,8 @@ class SignalBot:
             return
         text = (f"📐 *Trendline Book* | 15m\n`{symbol}` {sig['direction']}\n"
                 f"{sig['strategy']}\nEntry {sig['entry_price']:.9g}" + tl.summary(sig))
+        market = await marketdata.confirm(symbol, sig["direction"])
+        text += marketdata.signal_text(market)
         keys = InlineKeyboardMarkup([[
             InlineKeyboardButton("✅ Good", callback_data="good|" + key),
             InlineKeyboardButton("❌ Bad", callback_data="bad|" + key)
@@ -2857,6 +2886,7 @@ class SignalBot:
             (key, symbol, "15m", sig["direction"], sig["strategy"], sig["entry_price"],
              sig["stop_loss"], sig["tp1"], sig["tp2"], sig["tp3"], sig["sl_percent"],
              sig["rsi"], sig["adx"], sig["trend"]))
+        await self.save_market(key, market)
         await db_execute("UPDATE bot_stats SET value=value+1 WHERE key='total_signals'")
 
     async def scanner_loop(self):
