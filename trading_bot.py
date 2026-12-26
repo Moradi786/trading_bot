@@ -28,6 +28,7 @@ from telegram.error import Conflict, RetryAfter
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from aiohttp import web
+import moneyflow
 
 try:
     from google import genai
@@ -2076,6 +2077,19 @@ class TelegramManager:
                                 self.destination_retry = 0
                             await self.send(f"شناسه این چت: `{cid}`\\n{status}".replace("\\n", "\n"), chat_id=cid)
                             continue
+                        if parts[0] == "/flow":
+                            window = parts[1] if len(parts) > 1 else "1h"
+                            if window not in moneyflow.WINDOWS:
+                                await self.send("`/flow 5m | 15m | 1h | 4h | 1d`", chat_id=cid)
+                                continue
+
+                            async def _flow(w=window, c=cid):
+                                try:
+                                    await moneyflow.send_flow(self, w, c)
+                                except Exception as e:
+                                    LOGGER.error("Money flow: " + str(e))
+                            asyncio.create_task(_flow())
+                            continue
                         if parts[0] == "/stats":
                             rows = await db_execute("SELECT key, value FROM bot_stats")
                             stats = {r[0]: r[1] for r in rows}
@@ -2156,6 +2170,7 @@ class TelegramManager:
                                 "▫️ `/stats` — Statistics | آمار\n"
                                 "▫️ `/result ALERT_ID win/loss` — Report result | گزارش نتیجه\n"
                                 "▫️ `/analyze` — Chart analysis | تحلیل چارت\n"
+                                "▫️ `/flow 1h` — Money flow | جریان پول (5m, 15m, 1h, 4h, 1d)\n"
                                 "▫️ `/help` — Help | راهنما\n\n"
                                 "💡 *How to use | نحوه استفاده:*\n"
                                 "1. Wait for signal | منتظر سیگنال بمون\n"
