@@ -2085,7 +2085,7 @@ class TelegramManager:
 
                             async def _flow(w=window, c=cid):
                                 try:
-                                    await moneyflow.send_flow(self, w, c)
+                                    await moneyflow.send_flow(self, w, c, binance_limiter, _exchange_pause)
                                 except Exception as e:
                                     LOGGER.error("Money flow: " + str(e))
                             asyncio.create_task(_flow())
