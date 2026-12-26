@@ -1,0 +1,36 @@
+name: Backtest
+on:
+  workflow_dispatch:
+    inputs:
+      months:
+        description: "Months of history (3-48)"
+        default: "24"
+      coins:
+        description: "Coins, separated by commas (empty = 20 large coins)"
+        default: ""
+  push:
+    branches: [main]
+    paths: ["backtest.py", ".github/workflows/backtest.yml"]
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run backtest
+        env:
+          MONTHS: ${{ inputs.months || '24' }}
+          COINS: ${{ inputs.coins }}
+        run: |
+          args=(--months "$MONTHS")
+          if [ -n "$COINS" ]; then args+=(--coins "$COINS"); fi
+          python backtest.py "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backtest-results
+          path: backtest_results/
