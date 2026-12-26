@@ -30,6 +30,7 @@ from telegram.constants import ParseMode
 from aiohttp import web
 import marketdata
 import moneyflow
+import paper_htf
 
 try:
     from google import genai
@@ -228,6 +229,9 @@ if ALLOWED_TIMEFRAMES_STR:
 else:
     ALLOWED_TIMEFRAMES = TIMEFRAMES
 # استراتژی‌های مجاز — اگر خالی باشد همه مجازند
+# S1-S3 and Trendline lost money after costs in the backtest (2022-2026), so they are off by default.
+OLD_SIGNALS_ENABLED = os.getenv("OLD_SIGNALS_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+PAPER_HTF_ENABLED = os.getenv("PAPER_HTF_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 ALLOWED_STRATEGIES_STR = os.getenv("ALLOWED_STRATEGIES", "")
 ALLOWED_STRATEGIES = [s.strip() for s in ALLOWED_STRATEGIES_STR.split(",") if s.strip()] if ALLOWED_STRATEGIES_STR else []
 
@@ -488,7 +492,7 @@ EXCHANGES = [
      "parser": lambda d: _parse_bybit(d)},
     {"name":"OKX","weight":8,"limiter":okx_limiter,
      "url": (OKX_KLINES_URL + "?instId={symbol}-SWAP&bar={interval}&limit=200") if OKX_KLINES_URL else None,
-     "interval_map":{"15m":"15m","1h":"1H","4h":"4H","1d":"1D"},
+     "interval_map":{"15m":"15m","1h":"1H","4h":"4H","1d":"1Dutc"},
      "parser": lambda d: _parse_okx(d)}
 ]
 
@@ -2096,6 +2100,10 @@ class TelegramManager:
                         if parts[0] == "/coin":
                             asyncio.create_task(marketdata.send_coin(self, parts[1] if len(parts) > 1 else "BTC", cid))
                             continue
+                        if parts[0] == "/paper":
+                            book = getattr(self, "paper_htf", None)
+                            await self.send(await book.report() if book else "📝 معاملهٔ آزمایشی خاموش است.", chat_id=cid)
+                            continue
                         if parts[0] == "/market":
                             rows = await db_execute(
                                 "SELECT market_score, market_max, sum(CASE WHEN feedback='good' THEN 1 ELSE 0 END), "
@@ -2186,6 +2194,7 @@ class TelegramManager:
                                 "▫️ `/flow 1h` — Money flow | جریان پول (5m, 15m, 1h, 4h, 1d)\n"
                                 "▫️ `/coin BTC` — Futures data | OI، Funding، لیکوییدیشن\n"
                                 "▫️ `/market` — Market check results | نتیجهٔ تأیید بازار\n"
+                                "▫️ `/paper` — Paper trades | معاملات آزمایشی\n"
                                 "▫️ `/help` — Help | راهنما\n\n"
                                 "💡 *How to use | نحوه استفاده:*\n"
                                 "1. Wait for signal | منتظر سیگنال بمون\n"
@@ -2283,6 +2292,12 @@ class SignalBot:
                              (int(time.time()) + 3601,))
         LOGGER.info("S1-S3 filters removed: 2,4,6,7,8,9,10,14; 1H required; score floor=%s; weights=%s", MIN_SIGNAL_SCORE, (S1_SCORE,S2_SCORE,S3_SCORE,MTF_1H_SCORE))
         LOGGER.info("Trendline standalone mode: %s", tl.enabled("BOOK_ONLY", "1") and tl.enabled("ENABLED", "1"))
+        LOGGER.info("Old signals (S1-S3, Trendline): %s", "on" if OLD_SIGNALS_ENABLED else "off")
+        if PAPER_HTF_ENABLED:
+            self.tg.paper_htf = paper_htf.PaperHTF(db_execute, fetch_klines, self.tg.send)
+            await self.tg.paper_htf.setup()
+            self._paper_task = asyncio.create_task(self.tg.paper_htf.loop())
+            LOGGER.info("4h breakout paper trading: on")
         asyncio.create_task(self.tg.command_listener())
         try:
             await asyncio.wait_for(self.tg.bot.get_chat(chat_id=self.tg.chat_id), timeout=8)
@@ -2912,7 +2927,7 @@ class SignalBot:
 
                     book_only = tl.enabled("BOOK_ONLY", "1") and tl.enabled("ENABLED", "1")
                     btc_paused = time.time() < self.btc_pause_until
-                    if btc_paused and not book_only:
+                    if btc_paused and not book_only and OLD_SIGNALS_ENABLED:
                         await asyncio.sleep(5)
                         continue
 
@@ -2926,7 +2941,7 @@ class SignalBot:
                         LOGGER.info("Scan cycle {}: FULL scan (fast {} + slow {})".format(
                             self._scan_cycle, len(_fast_set), len(symbols) - len(_fast_set)))
 
-                    for symbol in symbols:
+                    for symbol in symbols if OLD_SIGNALS_ENABLED else ():
                         # دوباره چک کن که فقط کریپتو و طلا باشد
                         if not (symbol.endswith("USDT") or symbol.endswith("BUSD") or symbol in GOLD_SYMBOLS):
                             LOGGER.debug("Skipping non-crypto/gold: {}".format(symbol))
