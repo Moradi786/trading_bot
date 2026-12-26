@@ -8,9 +8,6 @@ on:
       coins:
         description: "Coins, separated by commas (empty = 20 large coins)"
         default: ""
-  push:
-    branches: [main]
-    paths: ["backtest.py", ".github/workflows/backtest.yml"]
 permissions:
   contents: read
 jobs:

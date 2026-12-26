@@ -40,6 +40,8 @@ STRATEGIES = {"S1": "DMI/EMA20", "S2": "Candle Setup", "S3": "HH/LL Breakout",
 EXITS = ("TP 1R", "TP 1.5R", "TP 2R", "TP 3R", "half 1R, rest 3R")
 GRID = {"min_sl": (0, .5, .8, 1.2), "adx": (0, 20, 25), "vol": (0, 1.2, 1.5), "h4": (False, True)}
 BASE = {"min_sl": 0, "adx": 0, "vol": 0, "h4": False}
+# Chosen on 2024-12..2026-04 and never changed since; --frozen tests it on other years.
+FROZEN = ("S4 TL", "TP 3R", {"min_sl": 1.2, "adx": 25, "vol": 1.5, "h4": True})
 BASE_EXIT = "TP 2R"   # TP1 of S1-S3 in the bot
 
 
@@ -185,7 +187,7 @@ def simulate(bars, i, side, stop, cost, slippage_limit):
 
 
 def signals_for_coin(args):
-    coin, months, folder, cost = args
+    coin, months, folder, cost, book_only = args
     load_settings()
     engine = load_engine()
     analyze = engine["analyze_signal"]
@@ -212,7 +214,7 @@ def signals_for_coin(args):
         window.append((now, last, last, last, last, 0.0))
         trend = h1(now)
         jobs = [analyze(window, coin, "15m", [], [], book_mode="only")]
-        if trend != "NEUTRAL":
+        if trend != "NEUTRAL" and not book_only:
             jobs.append(analyze(window, coin, "15m", [], [], h4(now), trend, max_sl=max_sl, book_mode="skip"))
         for sig in jobs:
             if not sig:
@@ -366,6 +368,24 @@ def report(signals, span, cost, info, min_trades):
     return "\n".join(lines) + "\n", data
 
 
+def frozen_report(signals, span, cost, info):
+    kind, plan, rule = FROZEN
+    day = lambda ms: dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).strftime("%Y-%m-%d")
+    rows = trades(signals, kind, plan, rule)
+    s = stats(rows)
+    lines = ["# آزمایش Trendline فیلترشده روی سال‌های دیگر", "",
+             f"{info['coins']} کوین، از {day(span[0])} تا {day(span[1])}، هزینه {cost * 100:.2f}٪. "
+             f"تنظیمات ثابت: {describe(rule, plan)}.", "", HEAD.format("بخش"), row("کل", s)]
+    for y in sorted({day(r[0])[:4] for r in rows}):
+        lines.append(row(y, stats([r for r in rows if day(r[0])[:4] == y])))
+    for side, label in ((1, "LONG"), (-1, "SHORT")):
+        lines.append(row(label, stats([r for r in rows if r[4] == side])))
+    lines += ["", f"**نتیجه: {verdict(s)}**"]
+    if info["missing"]:
+        lines += ["", "دادهٔ ناقص: " + "، ".join(info["missing"])]
+    return "\n".join(lines) + "\n", {"frozen": s}
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--coins", default=COINS)
@@ -373,6 +393,8 @@ def main():
     p.add_argument("--fee", type=float, default=0.05, help="percent per side")
     p.add_argument("--slippage", type=float, default=0.02, help="percent per side")
     p.add_argument("--min-trades", type=int, default=100)
+    p.add_argument("--end", default="", help="last month, YYYY-MM (default: last complete month)")
+    p.add_argument("--frozen", action="store_true", help="only test the FROZEN setting")
     p.add_argument("--data", default="backtest_data")
     p.add_argument("--out", default="backtest_results")
     a = p.parse_args()
@@ -383,10 +405,14 @@ def main():
         p.error("--coins must be names such as BTC,ETH")
     Path(a.data).mkdir(parents=True, exist_ok=True)
     Path(a.out).mkdir(parents=True, exist_ok=True)
-    cost, months = 2 * (a.fee + a.slippage) / 100, months_back(a.months)
+    until = None
+    if a.end:
+        year, month = map(int, a.end.split("-"))
+        until = dt.date(year + month // 12, month % 12 + 1, 1)
+    cost, months = 2 * (a.fee + a.slippage) / 100, months_back(a.months, until)
     signals, spans, missing = [], [], []
     with ProcessPoolExecutor(os.cpu_count()) as pool:
-        for coin, found, gone, n, span in pool.map(signals_for_coin, [(c, months, a.data, cost) for c in coins]):
+        for coin, found, gone, n, span in pool.map(signals_for_coin, [(c, months, a.data, cost, a.frozen) for c in coins]):
             print(f"{coin}: {n} candles, {len(found)} signals", flush=True)
             signals += found
             if span:
@@ -396,8 +422,10 @@ def main():
     if not spans:
         sys.exit("No data was downloaded.")
     signals.sort(key=lambda s: (s["t"], s["coin"]))
-    text, data = report(signals, (min(s[0] for s in spans), max(s[1] for s in spans)), cost,
-                        {"coins": len(spans), "missing": missing}, a.min_trades)
+    span = min(s[0] for s in spans), max(s[1] for s in spans)
+    info = {"coins": len(spans), "missing": missing}
+    text, data = frozen_report(signals, span, cost, info) if a.frozen else report(
+        signals, span, cost, info, a.min_trades)
     (Path(a.out) / "report.md").write_text(text, encoding="utf-8")
     (Path(a.out) / "results.json").write_text(json.dumps(data, indent=1, default=str), encoding="utf-8")
     print(text)

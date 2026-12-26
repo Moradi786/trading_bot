@@ -1,0 +1,29 @@
+name: Research
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["research_htf.py", ".github/workflows/research.yml"]
+permissions:
+  contents: read
+jobs:
+  trendline-older-years:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Run test
+        run: python backtest.py --frozen --months 35 --end 2024-11
+  higher-timeframes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Run test
+        run: python research_htf.py
+      - uses: actions/upload-artifact@v4
+        with: {name: research-results, path: backtest_results/}
